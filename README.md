@@ -5,33 +5,47 @@
 - **便携隔离（免管理员权限）**：所有配置与历史数据仅保存在 `cp-self.exe` 同级目录 `cp-self-data/` 下（可用 `-data <路径>` 覆盖），绝不读写用户目录或注册表；在无管理员权限的 Windows 11 电脑上放入任意可写目录（如 `D:\Tools\cp-self\`）即可运行，如需开机自启可将快捷方式放入 `Win+R` → `shell:startup`。
 - **全格式管理**：支持文本、富文本/HTML、图片截图（`CF_DIB`/`CF_DIBV5`/`PNG`，带缩略图、大图预览、另存 PNG）与文件列表（`CF_HDROP`）。
 
-## 离线编译（无需联网）
+## 离线编译（无需联网、无需管理员权限）
 
-环境要求：`Go 1.21+`（无需 Visual Studio / MinGW / C 编译器）。
+环境要求：`Go 1.21+`（纯标准库零依赖，无需 Visual Studio / MinGW / C 编译器，无需执行脚本文件）。
 
-### Windows 本地编译
+进入源码根目录后，按终端类型直接执行以下命令即可秒级生成单文件原生 Windows GUI 程序 `cp-self.exe`：
 
-双击或命令行运行 `build.bat`，或手动执行：
+### 方式一：Windows 11 命令提示符（CMD）
 
-```bat
+```cmd
 set CGO_ENABLED=0
 set GOPROXY=off
 set GOSUMDB=off
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o cp-self.exe ./cmd/cp-self
 ```
 
-### Linux / macOS 交叉编译 Windows 程序
+### 方式二：Windows 11 PowerShell
+
+```powershell
+$env:CGO_ENABLED = "0"
+$env:GOPROXY = "off"
+$env:GOSUMDB = "off"
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o cp-self.exe ./cmd/cp-self
+```
+
+### 方式三：Linux / macOS 交叉编译 Windows 程序
 
 ```bash
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOPROXY=off GOSUMDB=off \
   go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/cp-self.exe ./cmd/cp-self
 ```
 
-运行全量测试与合规审计（零依赖、零联网 AST 检查、便携隔离检查）：
+### 运行测试与合规审计（可选）
 
 ```bash
-go test -v -race ./...
+go test -v ./...
 ```
+
+> 合规审计测试自动校验：`go.mod` 零外部依赖、全仓库 Go AST 零网络包导入、零用户目录/注册表访问。
+> 若需在本机执行 ~1.8 GB（15,000 条记录）真实磁盘压测（测完自动清理临时文件）：
+> - CMD：`set CP_SELF_PERF=1 && go test -v -run TestScale1To2GB .`
+> - PowerShell：`$env:CP_SELF_PERF="1"; go test -v -run TestScale1To2GB .`
 
 ## 快捷键速查
 
