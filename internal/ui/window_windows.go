@@ -111,7 +111,8 @@ var activeApp *App
 
 // Run initializes and runs the Win32 GUI message loop until exit.
 // Caller must have called runtime.LockOSThread() beforehand.
-func Run(dataDir, configPath string, cfg *config.Config, st *store.Store, inst *win32.SingleInstance) error {
+// When startHidden is false, the main window is displayed immediately on startup.
+func Run(dataDir, configPath string, cfg *config.Config, st *store.Store, inst *win32.SingleInstance, startHidden bool) error {
 	win32.EnablePerMonitorDPI()
 
 	app := &App{
@@ -149,12 +150,17 @@ func Run(dataDir, configPath string, cfg *config.Config, st *store.Store, inst *
 		app.cfg.Hotkeys.PastePlainLast,
 	); err != nil {
 		app.tray.ShowBalloon("cp-self 热键冲突提示", err.Error()+"，请右键托盘图标打开「热键与设置」修改。", true)
+	} else if startHidden {
+		app.tray.ShowBalloon("cp-self 已在后台运行", fmt.Sprintf("按 %s 呼出剪切板历史，右键托盘图标可设置热键。", app.cfg.Hotkeys.ToggleWindow), false)
 	}
 
 	// Periodic background compaction timer (every 5 minutes).
 	win32.SetTimer(app.hwnd, timerCompactCheck, 5*60*1000)
 
 	app.refreshResults(true)
+	if !startHidden {
+		app.showPopup(0)
+	}
 
 	var msg win32.MSG
 	for {

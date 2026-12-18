@@ -25,6 +25,7 @@ func main() {
 
 	dataFlag := flag.String("data", "", "custom portable data directory (defaults to cp-self-data beside cp-self.exe)")
 	importFlag := flag.String("import", "", "import history from a SQLite 3 Main/Data database file (.db) into cp-self-data and exit")
+	silentFlag := flag.Bool("silent", false, "start hidden in the system tray (recommended for shell:startup auto-start)")
 	flag.Parse()
 
 	dataDir, err := config.ResolveDataDir(*dataFlag, "")
@@ -85,7 +86,7 @@ func main() {
 		return
 	}
 
-	if err := ui.Run(dataDir, cfgPath, cfg, st, inst); err != nil {
+	if err := ui.Run(dataDir, cfgPath, cfg, st, inst, *silentFlag); err != nil {
 		fatalDialog("运行界面失败", err)
 	}
 }
