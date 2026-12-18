@@ -107,33 +107,33 @@ func NewTheme(mode config.ThemeMode, dpi uint32) *Theme {
 	} else {
 		t.Mode = config.ThemeLight
 		t.BgMain = win32.RGB(255, 255, 255)
-		t.BgRowAlt = win32.RGB(244, 244, 244)
-		t.BgSurface = win32.RGB(246, 246, 246)
-		t.BgSidebar = win32.RGB(232, 232, 232)
-		t.BgInput = win32.RGB(246, 246, 246)
-		t.BgRowHover = win32.RGB(234, 239, 246)
-		t.BgRowSel = win32.RGB(214, 226, 240)
+		t.BgRowAlt = win32.RGB(243, 243, 243)
+		t.BgSurface = win32.RGB(240, 240, 240)
+		t.BgSidebar = win32.RGB(238, 238, 238)
+		t.BgInput = win32.RGB(240, 240, 240)
+		t.BgRowHover = win32.RGB(232, 232, 232)
+		t.BgRowSel = win32.RGB(204, 204, 204)
 		t.BgCloseHover = win32.RGB(216, 72, 72)
-		t.BgBadge = win32.RGB(226, 230, 236)
+		t.BgBadge = win32.RGB(224, 224, 224)
 		t.BgPinBadge = win32.RGB(254, 240, 199)
 		t.BgTagBadge = win32.RGB(214, 240, 224)
-		t.BgHighlight = win32.RGB(255, 240, 166)
-		t.BgScrollThumb = win32.RGB(194, 194, 194)
-		t.Border = win32.RGB(196, 196, 196)
-		t.BorderSubtle = win32.RGB(226, 226, 226)
-		t.Accent = win32.RGB(37, 99, 235)
-		t.TextPrimary = win32.RGB(30, 30, 30)
-		t.TextMuted = win32.RGB(130, 134, 142)
-		t.TextIndex = win32.RGB(168, 168, 168)
-		t.TextSel = win32.RGB(17, 17, 17)
-		t.TextHi = win32.RGB(17, 17, 17)
+		t.BgHighlight = win32.RGB(255, 238, 150)
+		t.BgScrollThumb = win32.RGB(180, 180, 180)
+		t.Border = win32.RGB(204, 204, 204)
+		t.BorderSubtle = win32.RGB(224, 224, 224)
+		t.Accent = win32.RGB(0, 120, 215)
+		t.TextPrimary = win32.RGB(0, 0, 0)
+		t.TextMuted = win32.RGB(127, 127, 127)
+		t.TextIndex = win32.RGB(180, 180, 180)
+		t.TextSel = win32.RGB(0, 0, 0)
+		t.TextHi = win32.RGB(0, 0, 0)
 		t.TextError = win32.RGB(198, 40, 40)
 		t.TextAccent = win32.RGB(255, 255, 255)
 
 		t.RowBgR, t.RowBgG, t.RowBgB = 255, 255, 255
-		t.RowAltR, t.RowAltG, t.RowAltB = 244, 244, 244
-		t.RowSelR, t.RowSelG, t.RowSelB = 214, 226, 240
-		t.RowHovR, t.RowHovG, t.RowHovB = 234, 239, 246
+		t.RowAltR, t.RowAltG, t.RowAltB = 243, 243, 243
+		t.RowSelR, t.RowSelG, t.RowSelB = 204, 204, 204
+		t.RowHovR, t.RowHovG, t.RowHovB = 232, 232, 232
 	}
 
 	t.BrBgMain = win32.CreateSolidBrush(t.BgMain)

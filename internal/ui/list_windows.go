@@ -180,35 +180,34 @@ func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.
 	}
 	win32.FillRect(hdc, &rc, bgBrush)
 
-	// Slim 2px left accent bar for selected row (or subtle pin indicator)
-	if selected {
-		accentRc := win32.RECT{
-			Left:   rc.Left,
+	// 2px left accent bar marks previously pasted items for quick visual history tracking.
+	if clip.LastPastedAt > 0 {
+		pastedRc := win32.RECT{
+			Left:   rc.Left + 1,
 			Top:    rc.Top,
-			Right:  rc.Left + t.Scale(2),
+			Right:  rc.Left + 1 + t.Scale(2),
 			Bottom: rc.Bottom,
 		}
-		win32.FillRect(hdc, &accentRc, t.BrAccent)
+		win32.FillRect(hdc, &pastedRc, t.BrAccent)
 	}
 
 	win32.SetBkMode(hdc, win32.TRANSPARENT)
 
-	// Ultra-subtle corner index (1..9, 0) in top-left corner, minimal horizontal footprint.
-	gutterW := t.Scale(15)
+	// Ultra-subtle corner index (1..9, 0) for top 10 items only; items 10+ get full left width.
+	contentLeft := rc.Left + t.Scale(6)
 	if idx < 10 {
 		numLabel := fmt.Sprintf("%d", (idx+1)%10)
 		win32.SelectObject(hdc, t.FontTiny)
 		win32.SetTextColor(hdc, t.TextIndex)
 		gRc := win32.RECT{
-			Left:   rc.Left + t.Scale(3),
-			Top:    rc.Top + t.Scale(2),
-			Right:  rc.Left + gutterW,
-			Bottom: rc.Top + t.Scale(15),
+			Left:   rc.Left + t.Scale(4),
+			Top:    rc.Top + t.Scale(1),
+			Right:  rc.Left + t.Scale(16),
+			Bottom: rc.Top + t.Scale(14),
 		}
 		win32.DrawText(hdc, numLabel, &gRc, win32.DT_LEFT|win32.DT_SINGLELINE)
+		contentLeft = rc.Left + t.Scale(16)
 	}
-
-	contentLeft := rc.Left + gutterW + t.Scale(2)
 	contentRight := rc.Right - t.Scale(6)
 
 	// Only draw minimal right-side pills when truly meaningful (Pinned, #Tag, HTML/RTF, Full-text hit)
@@ -246,6 +245,19 @@ func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.
 	if textRight < contentLeft+t.Scale(90) {
 		textRight = contentRight
 	}
+
+	// Optional inline CSS hex color swatch when a #RRGGBB color code is copied.
+	if r, g, b, ok := parseHexColorSwatch(clip.Description); ok {
+		swSz := t.Scale(14)
+		swTop := rc.Top + ((rc.Bottom-rc.Top)-swSz)/2
+		swRc := win32.RECT{Left: contentLeft, Top: swTop, Right: contentLeft + swSz, Bottom: swTop + swSz}
+		swBrush := win32.CreateSolidBrush(win32.RGB(r, g, b))
+		win32.FillRect(hdc, &swRc, swBrush)
+		win32.DeleteObject(swBrush)
+		win32.FrameRect(hdc, &swRc, t.BrBorder)
+		contentLeft += swSz + t.Scale(6)
+	}
+
 	a.paintHighlightedLines(hdc, clip.Description, item.MatchSpans, contentLeft, textRight, contentRight, rc.Top+t.Scale(3), rc.Bottom-t.Scale(2), textColor)
 }
 
@@ -258,12 +270,12 @@ func (a *App) paintImageRowContent(
 	textColor uint32,
 ) {
 	t := a.theme
-	padY := t.Scale(3)
+	padY := t.Scale(2)
 	maxThumbH := (bottom - top) - padY*2
 	if maxThumbH < 14 {
 		maxThumbH = 14
 	}
-	maxThumbW := t.Scale(88)
+	maxThumbW := t.Scale(140)
 
 	img := a.thumbs.getOrLoad(a.store, clip)
 	textX := left
@@ -480,4 +492,37 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes]) + "…"
+}
+
+func parseHexColorSwatch(s string) (r, g, b uint8, ok bool) {
+	s = strings.TrimSpace(s)
+	if len(s) != 7 || s[0] != '#' {
+		return 0, 0, 0, false
+	}
+	hexByte := func(hi, lo byte) (uint8, bool) {
+		hv, ok1 := fromHexDigit(hi)
+		lv, ok2 := fromHexDigit(lo)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		return (hv << 4) | lv, true
+	}
+	var ok1, ok2, ok3 bool
+	r, ok1 = hexByte(s[1], s[2])
+	g, ok2 = hexByte(s[3], s[4])
+	b, ok3 = hexByte(s[5], s[6])
+	return r, g, b, ok1 && ok2 && ok3
+}
+
+func fromHexDigit(c byte) (uint8, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }

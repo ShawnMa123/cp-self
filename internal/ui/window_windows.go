@@ -328,8 +328,8 @@ func (a *App) layout() {
 	}
 
 	bdr := int32(1)
-	sideW := t.Scale(22)
-	bottomH := t.Scale(34)
+	sideW := t.Scale(24)
+	bottomH := t.Scale(33)
 
 	contentRight := w - bdr - sideW
 	if contentRight < t.Scale(120) {
