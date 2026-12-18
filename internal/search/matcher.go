@@ -2,8 +2,11 @@ package search
 
 import (
 	"context"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"cp-self/internal/config"
@@ -60,79 +63,192 @@ func Execute(ctx context.Context, clips []model.Clip, rawQuery string, opts Opti
 		return res
 	}
 
-	items := make([]MatchResult, 0, min(len(clips), 64))
-	for i := range clips {
-		if i&63 == 0 {
-			if ctx.Err() != nil {
-				break
-			}
+	// Parallelize large scans across CPU cores while preserving exact clip order.
+	workers := 1
+	if len(clips) >= 1500 || (pq.FullText && len(clips) >= 64) {
+		workers = runtime.NumCPU()
+		if workers > 8 {
+			workers = 8
 		}
-		c := &clips[i]
-		if pq.KindFilter != 0 && c.Kind != pq.KindFilter {
-			continue
-		}
-
-		if pq.TagOnly {
-			if c.QuickPasteTag == "" {
-				continue
-			}
-			if pq.matchText(c.QuickPasteTag, nil) {
-				items = append(items, MatchResult{
-					Clip:          *c,
-					MatchedInMeta: true,
-				})
-			}
-			continue
-		}
-
-		var spans [][2]int
-		if pq.matchText(c.Description, &spans) {
-			items = append(items, MatchResult{
-				Clip:       *c,
-				MatchSpans: mergeSpans(spans),
-			})
-			continue
-		}
-
-		// Also match metadata (QuickPasteTag, SourceApp, SourceTitle) so images/files
-		// can be searched by app name or custom notes seamlessly.
-		meta := buildSearchMeta(c)
-		if meta != "" && pq.matchText(meta, nil) {
-			items = append(items, MatchResult{
-				Clip:          *c,
-				MatchedInMeta: true,
-			})
-			continue
-		}
-
-		// Match inline text if longer than Description.
-		if c.InlineText != "" && len(c.InlineText) > len(c.Description) {
-			if pq.matchText(c.InlineText, nil) {
-				items = append(items, MatchResult{
-					Clip:              *c,
-					MatchedInFullText: true,
-				})
-				continue
-			}
-		}
-
-		// Deep full-text search (/f or SearchFullText): stream untruncated blob on demand.
-		if pq.FullText && c.TextTruncated && loader != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			full, loadErr := loader(c)
-			if loadErr == nil && pq.matchText(full, nil) {
-				items = append(items, MatchResult{
-					Clip:              *c,
-					MatchedInFullText: true,
-				})
-			}
+		if workers < 1 {
+			workers = 1
 		}
 	}
 
-	res.Items = items
+	if workers == 1 {
+		res.Items = executeRange(ctx, clips, pq, loader)
+		return res
+	}
+
+	// For /f full-text disk scans, heavy truncated blobs may be clustered in one region;
+	// use dynamic work-stealing batches to keep all CPU cores busy while preserving order.
+	if pq.FullText {
+		type indexedMatch struct {
+			idx int
+			mr  MatchResult
+		}
+		var next atomic.Int64
+		const batchSize = 32
+		workerHits := make([][]indexedMatch, workers)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(wid int) {
+				defer wg.Done()
+				var local []indexedMatch
+				for {
+					if ctx.Err() != nil {
+						break
+					}
+					start := int(next.Add(batchSize) - batchSize)
+					if start >= len(clips) {
+						break
+					}
+					end := start + batchSize
+					if end > len(clips) {
+						end = len(clips)
+					}
+					for i := start; i < end; i++ {
+						if ctx.Err() != nil {
+							break
+						}
+						if mr, ok := matchSingleClip(&clips[i], pq, loader); ok {
+							local = append(local, indexedMatch{idx: i, mr: mr})
+						}
+					}
+				}
+				workerHits[wid] = local
+			}(w)
+		}
+		wg.Wait()
+
+		total := 0
+		for _, h := range workerHits {
+			total += len(h)
+		}
+		all := make([]indexedMatch, 0, total)
+		for _, h := range workerHits {
+			all = append(all, h...)
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].idx < all[j].idx })
+		merged := make([]MatchResult, len(all))
+		for i, im := range all {
+			merged[i] = im.mr
+		}
+		res.Items = merged
+		return res
+	}
+
+	chunkSize := (len(clips) + workers - 1) / workers
+	buckets := make([][]MatchResult, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		lo := w * chunkSize
+		if lo >= len(clips) {
+			break
+		}
+		hi := lo + chunkSize
+		if hi > len(clips) {
+			hi = len(clips)
+		}
+		wg.Add(1)
+		go func(idx, start, end int) {
+			defer wg.Done()
+			buckets[idx] = executeRange(ctx, clips[start:end], pq, loader)
+		}(w, lo, hi)
+	}
+	wg.Wait()
+
+	total := 0
+	for _, b := range buckets {
+		total += len(b)
+	}
+	merged := make([]MatchResult, 0, total)
+	for _, b := range buckets {
+		merged = append(merged, b...)
+	}
+	res.Items = merged
 	return res
+}
+
+func executeRange(ctx context.Context, clips []model.Clip, pq *ParsedQuery, loader FullTextLoader) []MatchResult {
+	items := make([]MatchResult, 0, min(len(clips), 64))
+	for i := range clips {
+		if i&31 == 0 && ctx.Err() != nil {
+			break
+		}
+		if mr, ok := matchSingleClip(&clips[i], pq, loader); ok {
+			items = append(items, mr)
+		}
+	}
+	return items
+}
+
+func matchSingleClip(c *model.Clip, pq *ParsedQuery, loader FullTextLoader) (MatchResult, bool) {
+	if pq.KindFilter != 0 && c.Kind != pq.KindFilter {
+		return MatchResult{}, false
+	}
+
+	if pq.TagOnly {
+		if c.QuickPasteTag == "" {
+			return MatchResult{}, false
+		}
+		if pq.matchText(c.QuickPasteTag, nil) {
+			return MatchResult{
+				Clip:          *c,
+				MatchedInMeta: true,
+			}, true
+		}
+		return MatchResult{}, false
+	}
+
+	var spans [][2]int
+	if pq.matchText(c.Description, &spans) {
+		return MatchResult{
+			Clip:       *c,
+			MatchSpans: mergeSpans(spans),
+		}, true
+	}
+
+	// Also match metadata (QuickPasteTag, SourceApp, SourceTitle) so images/files
+	// can be searched by app name or custom notes seamlessly.
+	meta := buildSearchMeta(c)
+	if meta != "" && pq.matchText(meta, nil) {
+		return MatchResult{
+			Clip:          *c,
+			MatchedInMeta: true,
+		}, true
+	}
+
+	// Match only the non-overlapping tail of InlineText (with small overlap window)
+	// to avoid re-scanning Description bytes already checked above.
+	if c.InlineText != "" && len(c.InlineText) > len(c.Description) {
+		tailStart := len(c.Description) - 128
+		if tailStart < 0 {
+			tailStart = 0
+		}
+		for tailStart > 0 && !utf8.RuneStart(c.InlineText[tailStart]) {
+			tailStart--
+		}
+		if pq.matchText(c.InlineText[tailStart:], nil) {
+			return MatchResult{
+				Clip:              *c,
+				MatchedInFullText: true,
+			}, true
+		}
+	}
+
+	// Deep full-text search (/f or SearchFullText): stream untruncated blob on demand.
+	if pq.FullText && c.TextTruncated && loader != nil {
+		full, loadErr := loader(c)
+		if loadErr == nil && pq.matchText(full, nil) {
+			return MatchResult{
+				Clip:              *c,
+				MatchedInFullText: true,
+			}, true
+		}
+	}
+	return MatchResult{}, false
 }
 
 func filterKindOnly(clips []model.Clip, kind model.ClipKind) []MatchResult {
@@ -185,15 +301,22 @@ func (pq *ParsedQuery) matchText(text string, spans *[][2]int) bool {
 			return false
 		}
 		if spans == nil {
-			return pq.regex.FindStringIndex(text) != nil
+			return pq.regex.MatchString(text)
 		}
-		locs := pq.regex.FindAllStringIndex(text, 32)
-		if len(locs) == 0 {
+		first := pq.regex.FindStringIndex(text)
+		if first == nil {
 			return false
 		}
-		for _, loc := range locs {
-			if loc[1] > loc[0] {
-				*spans = append(*spans, [2]int{loc[0], loc[1]})
+		if first[1] > first[0] {
+			*spans = append(*spans, [2]int{first[0], first[1]})
+		}
+		// Only allocate FindAllStringIndex if there may be more matches after the first.
+		if first[1] < len(text) {
+			rest := pq.regex.FindAllStringIndex(text[first[1]:], 31)
+			for _, loc := range rest {
+				if loc[1] > loc[0] {
+					*spans = append(*spans, [2]int{first[1] + loc[0], first[1] + loc[1]})
+				}
 			}
 		}
 		return true
@@ -232,16 +355,15 @@ func findLiteralSpans(text, needle string, caseSensitive bool, spans *[][2]int) 
 		return found
 	}
 
-	// Fast ASCII path when both strings are pure ASCII (covers most code/logs).
-	if isASCII(text) && isASCII(needle) {
-		low := strings.ToLower(text)
+	// Zero-allocation ASCII case-insensitive fast path when needle is pure ASCII.
+	if isASCII(needle) {
 		if spans == nil {
-			return strings.Contains(low, needle)
+			return indexFoldASCII(text, needle) >= 0
 		}
 		found := false
 		start := 0
-		for len(*spans) < 32 {
-			idx := strings.Index(low[start:], needle)
+		for len(*spans) < 32 && start <= len(text)-len(needle) {
+			idx := indexFoldASCII(text[start:], needle)
 			if idx < 0 {
 				break
 			}
@@ -308,6 +430,46 @@ func isASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// indexFoldASCII searches for lowercased ASCII needle inside arbitrary UTF-8 haystack
+// with zero heap allocations.
+func indexFoldASCII(haystack, lowerNeedle string) int {
+	nLen := len(lowerNeedle)
+	hLen := len(haystack)
+	if nLen == 0 {
+		return 0
+	}
+	if nLen > hLen {
+		return -1
+	}
+	c0 := lowerNeedle[0]
+	c0Upper := c0
+	if c0 >= 'a' && c0 <= 'z' {
+		c0Upper = c0 - ('a' - 'A')
+	}
+	limit := hLen - nLen
+	for i := 0; i <= limit; i++ {
+		b := haystack[i]
+		if b != c0 && b != c0Upper {
+			continue
+		}
+		match := true
+		for j := 1; j < nLen; j++ {
+			hb := haystack[i+j]
+			if hb >= 'A' && hb <= 'Z' {
+				hb += 'a' - 'A'
+			}
+			if hb != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 func mergeSpans(spans [][2]int) [][2]int {

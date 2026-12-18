@@ -278,32 +278,37 @@ type termNode struct {
 }
 
 func newTermNode(term string, caseSensitive bool) *termNode {
+	// Leading/trailing '*' wildcards are redundant for substring matching.
+	trimmed := strings.Trim(term, "*")
+	if trimmed == "" {
+		return &termNode{raw: "", caseSensitive: caseSensitive}
+	}
 	tn := &termNode{
-		raw:           term,
+		raw:           trimmed,
 		caseSensitive: caseSensitive,
 	}
-	if strings.ContainsAny(term, "*?") {
+	if strings.ContainsAny(trimmed, "*?") {
 		var b strings.Builder
 		if !caseSensitive {
 			b.WriteString("(?is)")
 		} else {
 			b.WriteString("(?s)")
 		}
-		for i := 0; i < len(term); i++ {
-			switch term[i] {
+		for i := 0; i < len(trimmed); i++ {
+			switch trimmed[i] {
 			case '*':
 				b.WriteString(".*?")
 			case '?':
 				b.WriteString(".")
 			default:
-				b.WriteString(regexp.QuoteMeta(term[i : i+1]))
+				b.WriteString(regexp.QuoteMeta(trimmed[i : i+1]))
 			}
 		}
 		if re, err := regexp.Compile(b.String()); err == nil {
 			tn.re = re
 		}
 	} else if !caseSensitive {
-		tn.lower = strings.ToLower(term)
+		tn.lower = strings.ToLower(trimmed)
 	}
 	return tn
 }

@@ -9,13 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"cp-self/internal/model"
 )
 
 // BlobStore manages content-addressed binary payloads under <dataDir>/blobs/<sha256[:2]>/<sha256>.<ext>.
 type BlobStore struct {
-	root string
+	root        string
+	shardMu     sync.RWMutex
+	createdDirs map[string]struct{}
 }
 
 // NewBlobStore initializes a BlobStore at root.
@@ -23,7 +26,26 @@ func NewBlobStore(root string) (*BlobStore, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, fmt.Errorf("create blob dir: %w", err)
 	}
-	return &BlobStore{root: root}, nil
+	return &BlobStore{
+		root:        root,
+		createdDirs: make(map[string]struct{}, 256),
+	}, nil
+}
+
+func (b *BlobStore) ensureShardDir(dir string) error {
+	b.shardMu.RLock()
+	_, ok := b.createdDirs[dir]
+	b.shardMu.RUnlock()
+	if ok {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b.shardMu.Lock()
+	b.createdDirs[dir] = struct{}{}
+	b.shardMu.Unlock()
+	return nil
 }
 
 // ExtForFormat maps canonical clipboard format names to readable blob file extensions.
@@ -57,9 +79,19 @@ func (b *BlobStore) blobPath(hash, ext string) string {
 	return filepath.Join(b.root, shard, hash+"."+ext)
 }
 
-// Put stores data content-addressed by its SHA-256 hex digest.
+// Put stores data content-addressed by its SHA-256 hex digest with full fsync durability.
 // Existing identical blobs are deduplicated without rewriting.
 func (b *BlobStore) Put(data []byte, ext string) (string, int64, error) {
+	return b.putInternal(data, ext, true)
+}
+
+// PutBulk stores data content-addressed without per-file fsync for high-throughput bulk imports.
+// Callers must follow a bulk session with Store.Compact() to commit durable metadata.
+func (b *BlobStore) PutBulk(data []byte, ext string) (string, int64, error) {
+	return b.putInternal(data, ext, false)
+}
+
+func (b *BlobStore) putInternal(data []byte, ext string, doSync bool) (string, int64, error) {
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 	size := int64(len(data))
@@ -70,7 +102,7 @@ func (b *BlobStore) Put(data []byte, ext string) (string, int64, error) {
 	}
 
 	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := b.ensureShardDir(dir); err != nil {
 		return "", 0, fmt.Errorf("create blob shard dir: %w", err)
 	}
 
@@ -84,10 +116,12 @@ func (b *BlobStore) Put(data []byte, ext string) (string, int64, error) {
 		_ = os.Remove(tmpName)
 		return "", 0, fmt.Errorf("write temp blob: %w", err)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", 0, fmt.Errorf("sync temp blob: %w", err)
+	if doSync {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", 0, fmt.Errorf("sync temp blob: %w", err)
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)

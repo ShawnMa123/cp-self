@@ -57,6 +57,11 @@ type Store struct {
 	byHash       map[string]*model.Clip
 	walOps       int
 
+	// Cached immutable read-only snapshot rebuilt lazily after mutations,
+	// making UI search keystrokes O(1) with zero deep-copy allocations.
+	cachedView []model.Clip
+	viewDirty  bool
+
 	onChange func()
 }
 
@@ -95,6 +100,7 @@ func Open(opts Options) (*Store, error) {
 		nextPinOrder: 1,
 		byID:         make(map[int64]*model.Clip),
 		byHash:       make(map[string]*model.Clip),
+		viewDirty:    true,
 	}
 
 	if err := s.loadSnapshot(); err != nil {
@@ -197,6 +203,7 @@ func (s *Store) loadSnapshot() error {
 }
 
 func (s *Store) applyWALRecord(rec WALRecord) {
+	s.viewDirty = true
 	switch rec.Op {
 	case OpAdd:
 		if rec.Clip == nil {
@@ -475,14 +482,164 @@ func (s *Store) Get(id int64) (model.Clip, bool) {
 }
 
 // List returns all clips in display order (pinned first, then newest first).
+// The returned slice is an isolated copy safe for callers to mutate.
 func (s *Store) List() []model.Clip {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]model.Clip, len(s.clips))
-	for i, c := range s.clips {
-		out[i] = c.Clone()
+	snap := s.Snapshot()
+	out := make([]model.Clip, len(snap))
+	for i := range snap {
+		out[i] = snap[i].Clone()
 	}
 	return out
+}
+
+// Snapshot returns a cached, read-only slice of all clips in display order.
+// Callers must NOT mutate the returned slice or its Formats elements.
+// Rebuilt only when the store mutates, providing O(1) zero-alloc reads during search.
+func (s *Store) Snapshot() []model.Clip {
+	s.mu.RLock()
+	if !s.viewDirty {
+		view := s.cachedView
+		s.mu.RUnlock()
+		return view
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.viewDirty {
+		return s.cachedView
+	}
+	view := make([]model.Clip, len(s.clips))
+	for i, c := range s.clips {
+		view[i] = c.Clone()
+	}
+	s.cachedView = view
+	s.viewDirty = false
+	return view
+}
+
+// Blobs returns the underlying content-addressed BlobStore (used by bulk importers).
+func (s *Store) Blobs() *BlobStore {
+	return s.blobs
+}
+
+// BulkSession provides high-throughput batched insertion (e.g. migrating large external databases)
+// without per-item WAL fsync or per-item re-sorting. Call Commit() to sort, compact, and notify.
+type BulkSession struct {
+	store    *Store
+	imported int
+	skipped  int
+}
+
+// BeginBulk starts a batched import session.
+func (s *Store) BeginBulk() *BulkSession {
+	return &BulkSession{store: s}
+}
+
+// AddWithPayloads writes raw format payloads via PutBulk and registers clip if its ContentHash
+// does not already exist in the store. Returns (inserted, error).
+func (b *BulkSession) AddWithPayloads(clip model.Clip, payloads map[string][]byte, thumbPNG []byte) (bool, error) {
+	s := b.store
+	if clip.ContentHash != "" {
+		s.mu.RLock()
+		_, dup := s.byHash[clip.ContentHash]
+		s.mu.RUnlock()
+		if dup {
+			b.skipped++
+			return false, nil
+		}
+	}
+
+	formats := make([]model.FormatEntry, 0, len(payloads))
+	formatNames := make([]string, 0, len(payloads))
+	for name := range payloads {
+		formatNames = append(formatNames, name)
+	}
+	sort.Strings(formatNames)
+	for _, name := range formatNames {
+		raw := payloads[name]
+		hash, size, err := s.blobs.PutBulk(raw, ExtForFormat(name))
+		if err != nil {
+			return false, fmt.Errorf("bulk store format %s: %w", name, err)
+		}
+		formats = append(formats, model.FormatEntry{
+			Name:     name,
+			BlobHash: hash,
+			Size:     size,
+		})
+	}
+	clip.Formats = formats
+
+	if len(thumbPNG) > 0 {
+		hash, _, err := s.blobs.PutBulk(thumbPNG, "png")
+		if err != nil {
+			return false, fmt.Errorf("bulk store thumb: %w", err)
+		}
+		clip.ThumbHash = hash
+	}
+
+	return b.AddPrestored(clip), nil
+}
+
+// AddPrestored inserts a clip whose Formats and ThumbHash blobs have already been written via Blobs().PutBulk.
+// Skips duplicates by ContentHash. Returns true if inserted.
+func (b *BulkSession) AddPrestored(clip model.Clip) bool {
+	s := b.store
+	now := s.opts.NowFunc().UnixMilli()
+	if clip.CreatedAt == 0 {
+		clip.CreatedAt = now
+	}
+	if clip.UpdatedAt == 0 {
+		clip.UpdatedAt = clip.CreatedAt
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if clip.ContentHash != "" {
+		if _, dup := s.byHash[clip.ContentHash]; dup {
+			b.skipped++
+			return false
+		}
+	}
+
+	clip.ID = s.nextID
+	s.nextID++
+	if clip.Pinned && clip.PinOrder == 0 {
+		clip.PinOrder = s.nextPinOrder
+		s.nextPinOrder++
+	} else if clip.PinOrder >= s.nextPinOrder {
+		s.nextPinOrder = clip.PinOrder + 1
+	}
+
+	cp := clip.Clone()
+	ptr := &cp
+	s.clips = append(s.clips, ptr)
+	s.byID[ptr.ID] = ptr
+	if ptr.ContentHash != "" {
+		s.byHash[ptr.ContentHash] = ptr
+	}
+	s.viewDirty = true
+	b.imported++
+	return true
+}
+
+// Commit sorts the index, persists one atomic snapshot, resets the WAL, and triggers onChange.
+func (b *BulkSession) Commit(applyPrune bool) (imported, skipped int, err error) {
+	s := b.store
+	s.mu.Lock()
+	s.sortClipsLocked()
+	if applyPrune {
+		s.pruneLocked()
+	}
+	s.viewDirty = true
+	err = s.compactLocked()
+	cb := s.onChange
+	s.mu.Unlock()
+	if err == nil && cb != nil {
+		cb()
+	}
+	return b.imported, b.skipped, err
 }
 
 // Count returns the total number of clips in the store.
@@ -780,6 +937,9 @@ func (s *Store) pruneLocked() int {
 		}
 	}
 
+	if removed > 0 {
+		s.viewDirty = true
+	}
 	return removed
 }
 
