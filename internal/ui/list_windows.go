@@ -352,7 +352,8 @@ func (a *App) paintHighlightedLines(
 		}
 		line := strings.TrimRight(desc[lineStart:lineEnd], "\r")
 		if strings.ContainsRune(line, '\t') {
-			line = strings.ReplaceAll(line, "\t", "  ")
+			// Replace 1-byte tab with 1-byte space to preserve exact UTF-8 byte offsets for MatchSpans.
+			line = strings.ReplaceAll(line, "\t", " ")
 		}
 		y := top + int32(lineIdx)*lineH
 		if y+t.Scale(12) > bottom {

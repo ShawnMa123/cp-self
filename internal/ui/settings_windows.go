@@ -57,6 +57,7 @@ type settingsState struct {
 
 var (
 	settingsClassOnce sync.Once
+	hotkeyRecorderCB  uintptr
 	curSettings       *settingsState
 )
 
@@ -80,6 +81,7 @@ func (a *App) openSettingsDialog() {
 			LpszClassName: clsPtr,
 		}
 		_, _ = win32.RegisterClassEx(&wc)
+		hotkeyRecorderCB = syscall.NewCallback(hotkeyRecorderWndProc)
 	})
 
 	t := a.theme
@@ -156,7 +158,7 @@ func (a *App) openSettingsDialog() {
 			fieldX, yPos, recW, rowH, hwnd, recID, a.hInst, 0)
 		win32.SendMessage(ed, win32.WM_SETFONT, t.FontUIBold, 1)
 		field.hwnd = ed
-		field.origWP = win32.SetWindowLongPtr(ed, win32.GWLP_WNDPROC, syscall.NewCallback(hotkeyRecorderWndProc))
+		field.origWP = win32.SetWindowLongPtr(ed, win32.GWLP_WNDPROC, hotkeyRecorderCB)
 
 		clr, _ := win32.CreateWindowEx(0, "BUTTON", "清除",
 			win32.WS_CHILD|win32.WS_VISIBLE|win32.WS_TABSTOP|win32.BS_PUSHBUTTON,
@@ -364,6 +366,11 @@ func settingsWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		return 1
 
 	case win32.WM_CTLCOLORSTATIC:
+		if st.findRecorder(lp) != nil {
+			win32.SetTextColor(wp, a.theme.TextPrimary)
+			win32.SetBkColor(wp, a.theme.BgInput)
+			return a.theme.BrBgInput
+		}
 		if lp == st.statusLbl && st.statusError {
 			win32.SetTextColor(wp, a.theme.TextError)
 		} else {
@@ -395,6 +402,12 @@ func settingsWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			a.saveSettings(st)
 			return 0
 		case ctrlIDSettingsExit:
+			a.closeSettingsDialog(true)
+			return 0
+		}
+
+	case win32.WM_KEYDOWN:
+		if uint32(wp) == hotkey.VKEscape {
 			a.closeSettingsDialog(true)
 			return 0
 		}
@@ -458,6 +471,9 @@ func hotkeyRecorderWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			return 0
 		}
 		if mods == 0 && vk == hotkey.VKEscape {
+			if a := activeApp; a != nil {
+				a.closeSettingsDialog(true)
+			}
 			return 0
 		}
 

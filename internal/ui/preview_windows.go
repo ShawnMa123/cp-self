@@ -34,6 +34,7 @@ type previewState struct {
 
 var (
 	previewClassOnce sync.Once
+	previewEditCB    uintptr
 	curPreview       *previewState
 )
 
@@ -59,6 +60,7 @@ func (a *App) openPreview(clip *model.Clip) {
 			LpszClassName: clsPtr,
 		}
 		_, _ = win32.RegisterClassEx(&wc)
+		previewEditCB = syscall.NewCallback(previewEditWndProc)
 	})
 
 	st := &previewState{clip: clip.Clone()}
@@ -66,7 +68,7 @@ func (a *App) openPreview(clip *model.Clip) {
 	work := win32.GetMonitorWorkArea(pt)
 	maxW := int((work.Right - work.Left) * 80 / 100)
 	maxH := int((work.Bottom - work.Top) * 80 / 100)
-	headerH := int(a.theme.Scale(34))
+	headerH := int(a.theme.Scale(32))
 
 	var winW, winH int32
 	var title string
@@ -137,7 +139,7 @@ func (a *App) openPreview(clip *model.Clip) {
 		if err == nil {
 			st.textEdit = edit
 			win32.SendMessage(edit, win32.WM_SETFONT, a.theme.FontMono, 1)
-			st.origEditWP = win32.SetWindowLongPtr(edit, win32.GWLP_WNDPROC, syscall.NewCallback(previewEditWndProc))
+			st.origEditWP = win32.SetWindowLongPtr(edit, win32.GWLP_WNDPROC, previewEditCB)
 		}
 	}
 
@@ -211,7 +213,8 @@ func previewWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			}
 		case 'S':
 			if st.clip.Kind == model.KindImage {
-				a.saveSelectedImagePNG()
+				clip := st.clip
+				a.saveImageClipPNG(&clip)
 				return 0
 			}
 		case hotkey.VKReturn:
@@ -244,10 +247,28 @@ func previewEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	}
 	if msg == win32.WM_KEYDOWN {
 		vk := uint32(wp)
+		ctrl := win32.GetKeyState(hotkey.VKControl)&-32768 != 0
+		shift := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
 		if vk == hotkey.VKEscape || vk == hotkey.VKF1+2 {
 			a.closePreview()
 			return 0
 		}
+		if ctrl && vk == 'A' {
+			win32.SendMessage(hwnd, win32.EM_SETSEL, 0, ^uintptr(0))
+			return 0
+		}
+		if ctrl && vk == 'C' {
+			var selStart, selEnd uint32
+			win32.SendMessage(hwnd, win32.EM_GETSEL, uintptr(unsafe.Pointer(&selStart)), uintptr(unsafe.Pointer(&selEnd)))
+			if selStart == selEnd {
+				clip := st.clip
+				_ = clipboard.Restore(a.hwnd, a.store, &clip, shift)
+				return 0
+			}
+		}
+	}
+	if msg == win32.WM_CHAR && uint32(wp) == 0x01 { // Ctrl+A
+		return 0
 	}
 	return win32.CallWindowProc(st.origEditWP, hwnd, msg, wp, lp)
 }
@@ -298,9 +319,9 @@ func paintPreview(hwnd uintptr, a *App, st *previewState) {
 	}
 	parts = append(parts, time.UnixMilli(st.clip.CreatedAt).Format("2006-01-02 15:04:05"))
 	if st.clip.Kind == model.KindImage {
-		parts = append(parts, "Esc 关闭 · S 另存 PNG · Enter 粘贴")
+		parts = append(parts, "Esc 关闭 · Ctrl+C 复制 · S 另存 PNG · Enter 粘贴")
 	} else {
-		parts = append(parts, "Esc/F3 关闭")
+		parts = append(parts, "Esc/F3 关闭 · Ctrl+A 全选 · Ctrl+C 复制")
 	}
 
 	win32.SetBkMode(memDC, win32.TRANSPARENT)

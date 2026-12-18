@@ -25,17 +25,20 @@ const (
 )
 
 type editorState struct {
-	hwnd         uintptr
-	clip         model.Clip
-	origText     string
-	tagEdit      uintptr
-	textEdit     uintptr
-	saveBtn      uintptr
-	cancelBtn    uintptr
+	hwnd        uintptr
+	clip        model.Clip
+	origText    string
+	tagEdit     uintptr
+	origTagWP   uintptr
+	textEdit    uintptr
+	origTextWP  uintptr
+	saveBtn     uintptr
+	cancelBtn   uintptr
 }
 
 var (
 	editorClassOnce sync.Once
+	editorFieldCB   uintptr
 	curEditor       *editorState
 )
 
@@ -56,6 +59,7 @@ func (a *App) openEditorDialog(clip *model.Clip) {
 			LpszClassName: clsPtr,
 		}
 		_, _ = win32.RegisterClassEx(&wc)
+		editorFieldCB = syscall.NewCallback(editorFieldWndProc)
 	})
 
 	t := a.theme
@@ -111,6 +115,7 @@ func (a *App) openEditorDialog(clip *model.Clip) {
 		win32.WS_CHILD|win32.WS_VISIBLE|win32.WS_TABSTOP|win32.ES_LEFT|win32.ES_AUTOHSCROLL,
 		pad, pad+t.Scale(24), cw-pad*2, t.Scale(28), hwnd, ctrlIDEditorTag, a.hInst, 0)
 	win32.SendMessage(st.tagEdit, win32.WM_SETFONT, t.FontUI, 1)
+	st.origTagWP = win32.SetWindowLongPtr(st.tagEdit, win32.GWLP_WNDPROC, editorFieldCB)
 
 	btnY := ch - pad - t.Scale(30)
 	if isText {
@@ -130,6 +135,7 @@ func (a *App) openEditorDialog(clip *model.Clip) {
 				win32.ES_MULTILINE|win32.ES_AUTOVSCROLL|win32.ES_AUTOHSCROLL|win32.ES_WANTRETURN,
 			pad, txtTop, cw-pad*2, txtH, hwnd, ctrlIDEditorText, a.hInst, 0)
 		win32.SendMessage(st.textEdit, win32.WM_SETFONT, t.FontMono, 1)
+		st.origTextWP = win32.SetWindowLongPtr(st.textEdit, win32.GWLP_WNDPROC, editorFieldCB)
 	} else {
 		summary := fmt.Sprintf("条目摘要: %s  |  来源: %s", clip.Description, clip.SourceApp)
 		lblInfo, _ := win32.CreateWindowEx(0, "STATIC", summary,
@@ -230,4 +236,39 @@ func editorWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	}
 
 	return win32.DefWindowProc(hwnd, msg, wp, lp)
+}
+
+func editorFieldWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
+	a := activeApp
+	st := curEditor
+	if a == nil || st == nil {
+		return win32.DefWindowProc(hwnd, msg, wp, lp)
+	}
+	orig := st.origTagWP
+	if hwnd == st.textEdit {
+		orig = st.origTextWP
+	}
+	if msg == win32.WM_KEYDOWN {
+		vk := uint32(wp)
+		ctrl := win32.GetKeyState(hotkey.VKControl)&-32768 != 0
+		if vk == hotkey.VKEscape {
+			a.closeEditorDialog()
+			return 0
+		}
+		if ctrl && vk == 'A' {
+			win32.SendMessage(hwnd, win32.EM_SETSEL, 0, ^uintptr(0))
+			return 0
+		}
+		if vk == hotkey.VKReturn && (hwnd == st.tagEdit || ctrl) {
+			win32.PostMessage(st.hwnd, win32.WM_COMMAND, ctrlIDEditorSave, 0)
+			return 0
+		}
+	}
+	if msg == win32.WM_CHAR {
+		ch := uint32(wp)
+		if ch == hotkey.VKEscape || ch == 0x01 || (ch == hotkey.VKReturn && hwnd == st.tagEdit) {
+			return 0
+		}
+	}
+	return win32.CallWindowProc(orig, hwnd, msg, wp, lp)
 }

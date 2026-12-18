@@ -37,13 +37,14 @@ const (
 	// Context menu command IDs
 	ctxPaste        = 3001
 	ctxPastePlain   = 3002
-	ctxPreview      = 3003
-	ctxTogglePin    = 3004
-	ctxEdit         = 3005
-	ctxSavePNG      = 3006
-	ctxCopyPlain    = 3007
-	ctxDelete       = 3008
-	ctxClearFilters = 3009
+	ctxCopy         = 3003
+	ctxCopyPlain    = 3004
+	ctxPreview      = 3005
+	ctxTogglePin    = 3006
+	ctxEdit         = 3007
+	ctxSavePNG      = 3008
+	ctxDelete       = 3009
+	ctxClearFilters = 3010
 
 	// More menu ("...") command IDs
 	moreKindAll   = 3101
@@ -119,9 +120,10 @@ type App struct {
 	hoverBtnID    string
 
 	// Window behavior state
-	stayOpen     bool // toggled by right-sidebar pin button (ignores HideOnBlur)
-	noticeText   string
-	inModal      bool
+	stayOpen          bool // toggled by right-sidebar pin button (ignores HideOnBlur)
+	noticeText        string
+	suppressSpaceChar bool
+	inModal           bool
 	importing    bool
 	importResult string
 	importErr    error
@@ -657,6 +659,15 @@ func (a *App) ensureSelectedVisible() {
 	a.clampScroll()
 }
 
+func (a *App) clearSearchSelection() {
+	if a.searchEdit == 0 {
+		return
+	}
+	n := len([]rune(win32.GetWindowText(a.searchEdit)))
+	pos := uintptr(n)
+	win32.SendMessage(a.searchEdit, win32.EM_SETSEL, pos, pos)
+}
+
 func (a *App) moveSelection(delta int) {
 	if len(a.results) == 0 {
 		return
@@ -672,6 +683,7 @@ func (a *App) moveSelection(delta int) {
 	if a.selectedIdx >= len(a.results) {
 		a.selectedIdx = len(a.results) - 1
 	}
+	a.clearSearchSelection()
 	a.ensureSelectedVisible()
 	win32.InvalidateRect(a.hwnd, nil, false)
 }
@@ -697,6 +709,7 @@ func (a *App) pasteClip(clip *model.Clip, plainTextOnly bool) {
 		return
 	}
 	_ = a.store.MarkPasted(clip.ID, a.cfg.Paste.UpdateTimestampOnPaste)
+	a.refreshResults(false)
 
 	target := a.tracker.Target()
 	if target.TopHWND != 0 {
@@ -825,6 +838,13 @@ func (a *App) deleteSelected() {
 func (a *App) saveSelectedImagePNG() {
 	clip, ok := a.selectedClip()
 	if !ok || clip.Kind != model.KindImage {
+		return
+	}
+	a.saveImageClipPNG(clip)
+}
+
+func (a *App) saveImageClipPNG(clip *model.Clip) {
+	if clip == nil || clip.Kind != model.KindImage {
 		return
 	}
 	pngData, err := a.store.ReadFormatBlob(clip, model.FormatPNG)
@@ -957,6 +977,8 @@ func (a *App) showListContextMenu(screenX, screenY int32) {
 
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPaste, "粘贴\tEnter")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPastePlain, "纯文本粘贴\tShift+Enter")
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopy, "复制到剪切板\tCtrl+C")
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopyPlain, "仅复制纯文本\tCtrl+Shift+C")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPreview, "预览大图 / 全文\tF3")
 	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
 
@@ -969,7 +991,6 @@ func (a *App) showListContextMenu(screenX, screenY int32) {
 	if clip.Kind == model.KindImage {
 		win32.AppendMenu(hMenu, win32.MF_STRING, ctxSavePNG, "图片另存为 PNG...\tCtrl+S")
 	}
-	win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopyPlain, "仅复制纯文本到剪切板")
 	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxDelete, "删除条目\tCtrl+Del")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxClearFilters, "清除筛选条件")
@@ -983,6 +1004,10 @@ func (a *App) showListContextMenu(screenX, screenY int32) {
 		a.pasteClip(clip, false)
 	case ctxPastePlain:
 		a.pasteClip(clip, true)
+	case ctxCopy:
+		a.copySelectedToClipboard(false)
+	case ctxCopyPlain:
+		a.copySelectedToClipboard(true)
 	case ctxPreview:
 		a.openPreview(clip)
 	case ctxTogglePin:
@@ -990,12 +1015,7 @@ func (a *App) showListContextMenu(screenX, screenY int32) {
 	case ctxEdit:
 		a.openEditorDialog(clip)
 	case ctxSavePNG:
-		a.saveSelectedImagePNG()
-	case ctxCopyPlain:
-		text, err := a.store.ReadFullText(clip)
-		if err == nil {
-			_ = clipboard.WritePlainText(a.hwnd, text)
-		}
+		a.saveImageClipPNG(clip)
 	case ctxDelete:
 		a.deleteSelected()
 	case ctxClearFilters:
@@ -1514,6 +1534,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			win32.InvalidateRect(hwnd, nil, false)
 			if a.searchEdit != 0 {
 				win32.SetFocus(a.searchEdit)
+				a.clearSearchSelection()
 			}
 		}
 		return 0
@@ -1648,6 +1669,7 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		case hotkey.VKSpace:
 			if !ctrl && !shift && win32.GetWindowText(hwnd) == "" {
 				if clip, ok := a.selectedClip(); ok {
+					a.suppressSpaceChar = true
 					a.openPreview(clip)
 					return 0
 				}
@@ -1666,6 +1688,9 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 		if ctrl {
 			switch {
+			case vk == 'A':
+				win32.SendMessage(hwnd, win32.EM_SETSEL, 0, ^uintptr(0))
+				return 0
 			case vk == 'C':
 				// If the user highlighted text in the search box, let standard edit copy work.
 				// Otherwise, copy the currently selected clipboard entry to the system clipboard.
@@ -1702,9 +1727,29 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 	}
 
+	if msg == win32.WM_MOUSEWHEEL {
+		return mainWndProc(a.hwnd, msg, wp, lp)
+	}
+
 	if msg == win32.WM_CHAR {
-		if uint32(wp) == hotkey.VKReturn || uint32(wp) == hotkey.VKEscape {
+		ch := uint32(wp)
+		if ch == hotkey.VKReturn || ch == hotkey.VKEscape {
 			return 0
+		}
+		if ch == hotkey.VKSpace && a.suppressSpaceChar {
+			a.suppressSpaceChar = false
+			return 0
+		}
+		// Suppress control characters generated by our Ctrl+A/E/P/R/S shortcuts to prevent Windows beep.
+		switch ch {
+		case 0x01, 0x05, 0x10, 0x12, 0x13: // Ctrl+A, Ctrl+E, Ctrl+P, Ctrl+R, Ctrl+S
+			return 0
+		case 0x03: // Ctrl+C
+			var selStart, selEnd uint32
+			win32.SendMessage(hwnd, win32.EM_GETSEL, uintptr(unsafe.Pointer(&selStart)), uintptr(unsafe.Pointer(&selEnd)))
+			if selStart == selEnd {
+				return 0
+			}
 		}
 	}
 
