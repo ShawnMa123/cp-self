@@ -15,6 +15,7 @@ var (
 
 	comdlg32            = syscall.NewLazyDLL("comdlg32.dll")
 	procGetSaveFileName = comdlg32.NewProc("GetSaveFileNameW")
+	procGetOpenFileName = comdlg32.NewProc("GetOpenFileNameW")
 
 	dwmapi                    = syscall.NewLazyDLL("dwmapi.dll")
 	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
@@ -77,6 +78,32 @@ func ShowSavePNGDialog(owner uintptr, defaultName string) (string, bool) {
 		Flags:       OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
 	}
 	r, _, _ := procGetSaveFileName.Call(uintptr(unsafe.Pointer(&ofn)))
+	if r == 0 {
+		return "", false
+	}
+	return syscall.UTF16ToString(fileBuf), true
+}
+
+// ShowOpenDBDialog opens the native Windows Open File dialog filtered for SQLite history databases.
+func ShowOpenDBDialog(owner uintptr) (string, bool) {
+	fileBuf := make([]uint16, 1024)
+	filter := utf16DoubleNull([]string{
+		"SQLite Database (*.db;*.sqlite;*.sqlite3)", "*.db;*.sqlite;*.sqlite3",
+		"All Files (*.*)", "*.*",
+	})
+	title, _ := syscall.UTF16PtrFromString("选择要导入的 SQLite 历史数据库 - cp-self")
+
+	ofn := OPENFILENAMEW{
+		LStructSize:  uint32(unsafe.Sizeof(OPENFILENAMEW{})),
+		HwndOwner:    owner,
+		LpstrFilter:  &filter[0],
+		NFilterIndex: 1,
+		LpstrFile:    &fileBuf[0],
+		NMaxFile:     uint32(len(fileBuf)),
+		LpstrTitle:   title,
+		Flags:        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+	}
+	r, _, _ := procGetOpenFileName.Call(uintptr(unsafe.Pointer(&ofn)))
 	if r == 0 {
 		return "", false
 	}

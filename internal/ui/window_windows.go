@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -16,6 +17,7 @@ import (
 	"cp-self/internal/config"
 	"cp-self/internal/focus"
 	"cp-self/internal/hotkey"
+	"cp-self/internal/importer"
 	"cp-self/internal/model"
 	"cp-self/internal/paste"
 	"cp-self/internal/search"
@@ -71,17 +73,23 @@ type App struct {
 	thumbs    *thumbCache
 
 	// Search & list state
-	searchMode    config.SearchMode
-	caseSensitive bool
-	kindFilter    model.ClipKind
-	searchQuery   string
-	results       []search.MatchResult
-	totalClips    int
-	compileErr    error
-	selectedIdx   int
-	hoverIdx      int
-	scrollTop     int
-	searchCancel  context.CancelFunc
+	searchMode     config.SearchMode
+	caseSensitive  bool
+	kindFilter     model.ClipKind
+	searchQuery    string
+	results        []search.MatchResult
+	totalClips     int
+	compileErr     error
+	selectedIdx    int
+	hoverIdx       int
+	scrollTop      int
+	searchCancel   context.CancelFunc
+	searchSeq      uint64
+	searchingAsync bool
+	asyncMu        sync.Mutex
+	asyncSeq       uint64
+	asyncResetSel  bool
+	asyncRes       search.QueryResult
 
 	// Layout regions
 	toolbarBtns []toolbarBtn
@@ -90,9 +98,12 @@ type App struct {
 	hoverBtnID  string
 
 	// Modal / sub-window state
-	inModal     bool
-	previewHwnd uintptr
-	editorHwnd  uintptr
+	inModal      bool
+	importing    bool
+	importResult string
+	importErr    error
+	previewHwnd  uintptr
+	editorHwnd   uintptr
 	settingsHwnd uintptr
 }
 
@@ -461,16 +472,49 @@ func (a *App) refreshResults(resetSelection bool) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.searchCancel = cancel
+	a.searchSeq++
+	seq := a.searchSeq
 
-	clips := a.store.List()
+	clips := a.store.Snapshot()
 	opts := search.Options{
 		Mode:          a.searchMode,
 		CaseSensitive: a.caseSensitive,
 		FullText:      a.cfg.Search.SearchFullText,
 		KindFilter:    a.kindFilter,
 	}
-	res := search.Execute(ctx, clips, a.searchQuery, opts, a.store.ReadFullText)
 
+	// Run potentially heavy queries (/f full-text disk scan or RegEx over large history)
+	// asynchronously so typing never blocks the Win32 UI thread.
+	qTrim := strings.TrimLeft(a.searchQuery, " \t")
+	isHeavy := opts.FullText ||
+		strings.HasPrefix(qTrim, "/f") || strings.HasPrefix(qTrim, `\f`) ||
+		(len(clips) >= 3000 && (opts.Mode == config.SearchModeRegex || strings.HasPrefix(qTrim, "/r") || strings.HasPrefix(qTrim, `\r`)))
+
+	if isHeavy && a.hwnd != 0 && qTrim != "" {
+		a.searchingAsync = true
+		win32.InvalidateRect(a.hwnd, &a.statusRect, false)
+		query := a.searchQuery
+		go func() {
+			res := search.Execute(ctx, clips, query, opts, a.store.ReadFullText)
+			if ctx.Err() != nil {
+				return
+			}
+			a.asyncMu.Lock()
+			a.asyncSeq = seq
+			a.asyncResetSel = resetSelection
+			a.asyncRes = res
+			a.asyncMu.Unlock()
+			win32.PostMessage(a.hwnd, wmSearchDone, uintptr(seq), 0)
+		}()
+		return
+	}
+
+	a.searchingAsync = false
+	res := search.Execute(ctx, clips, a.searchQuery, opts, a.store.ReadFullText)
+	a.applySearchResult(res, resetSelection)
+}
+
+func (a *App) applySearchResult(res search.QueryResult, resetSelection bool) {
 	a.results = res.Items
 	a.totalClips = res.TotalClips
 	a.compileErr = res.CompileErr
@@ -609,11 +653,12 @@ func (a *App) pasteIndex(idx int, plainTextOnly bool) {
 
 func (a *App) pasteLatestPlainGlobal() {
 	a.tracker.Capture()
-	clips := a.store.List()
+	clips := a.store.Snapshot()
 	if len(clips) == 0 {
 		return
 	}
-	a.pasteClip(&clips[0], true)
+	c := clips[0]
+	a.pasteClip(&c, true)
 }
 
 func (a *App) cycleSearchMode() {
@@ -761,6 +806,13 @@ func (a *App) showTrayMenu() {
 
 	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuOpen, fmt.Sprintf("打开 cp-self (%s)", a.cfg.Hotkeys.ToggleWindow))
 	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuSettings, "热键与设置...")
+	importFlags := uint32(win32.MF_STRING)
+	importLabel := "导入 SQLite 历史库 (.db)..."
+	if a.importing {
+		importFlags |= win32.MF_GRAYED
+		importLabel = "正在后台导入历史库..."
+	}
+	win32.AppendMenu(hMenu, importFlags, trayMenuImportDB, importLabel)
 	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
 	pauseFlags := uint32(win32.MF_STRING)
 	pauseText := "暂停剪切板监听"
@@ -789,6 +841,8 @@ func (a *App) showTrayMenu() {
 		a.showPopup(0)
 	case trayMenuSettings:
 		a.openSettingsDialog()
+	case trayMenuImportDB:
+		a.startImportDBDialog()
 	case trayMenuPause:
 		if a.listener != nil {
 			a.listener.SetPaused(!a.listener.IsPaused())
@@ -810,6 +864,42 @@ func (a *App) clearSearchAndFilters() {
 		win32.SetWindowText(a.searchEdit, "")
 	}
 	a.refreshResults(true)
+}
+
+func (a *App) startImportDBDialog() {
+	if a.importing {
+		return
+	}
+	a.inModal = true
+	dbPath, ok := win32.ShowOpenDBDialog(a.hwnd)
+	a.inModal = false
+	if !ok || strings.TrimSpace(dbPath) == "" {
+		return
+	}
+
+	a.importing = true
+	a.tray.ShowBalloon("cp-self 开始导入历史库", fmt.Sprintf("正在后台流式导入 %s，完成后将弹窗提示。", filepath.Base(dbPath)), false)
+
+	go func(path string) {
+		stats, err := importer.ImportSQLiteHistory(context.Background(), path, a.store, nil)
+		if err != nil {
+			a.importErr = err
+			a.importResult = ""
+		} else {
+			a.importErr = nil
+			a.importResult = fmt.Sprintf(
+				"历史库导入完成 (%s)\n\n读取主表记录: %d 条\n成功导入: %d 条\n自动去重跳过: %d 条\n跳过分组记录: %d 条\n转换图片(PNG+缩略图): %d 张\n耗时: %v",
+				filepath.Base(path),
+				stats.TotalMainRows,
+				stats.Imported,
+				stats.DuplicatesSkipped,
+				stats.GroupsSkipped,
+				stats.ImagesConverted,
+				stats.Duration.Round(time.Millisecond),
+			)
+		}
+		win32.PostMessage(a.hwnd, wmImportDone, 0, 0)
+	}(dbPath)
 }
 
 func (a *App) paintMain(hwnd uintptr) {
@@ -946,7 +1036,11 @@ func (a *App) paintStatusBar(hdc uintptr) {
 	}
 
 	win32.SetTextColor(hdc, t.TextMuted)
-	status := fmt.Sprintf("%d / %d 条 · Enter 粘贴 · Shift+Enter 纯文本 · F3 预览 · Ctrl+R 切搜索", len(a.results), a.totalClips)
+	prefix := ""
+	if a.searchingAsync {
+		prefix = "正在检索... · "
+	}
+	status := fmt.Sprintf("%s%d / %d 条 · Enter 粘贴 · Shift+Enter 纯文本 · F3 预览 · Ctrl+R 切搜索", prefix, len(a.results), a.totalClips)
 	win32.DrawText(hdc, status, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 }
 
@@ -1171,6 +1265,30 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 		a.updateScrollbar()
 		win32.InvalidateRect(hwnd, nil, false)
+		return 0
+
+	case wmSearchDone:
+		a.asyncMu.Lock()
+		seq := a.asyncSeq
+		res := a.asyncRes
+		resetSel := a.asyncResetSel
+		a.asyncMu.Unlock()
+		if seq == a.searchSeq {
+			a.searchingAsync = false
+			a.applySearchResult(res, resetSel)
+		}
+		return 0
+
+	case wmImportDone:
+		a.importing = false
+		a.refreshResults(true)
+		a.inModal = true
+		if a.importErr != nil {
+			win32.MessageBox(a.hwnd, "导入历史库失败:\n\n"+a.importErr.Error(), "cp-self", win32.MB_OK|win32.MB_ICONERROR)
+		} else {
+			win32.MessageBox(a.hwnd, a.importResult, "cp-self 导入完成", win32.MB_OK|win32.MB_ICONINFORMATION)
+		}
+		a.inModal = false
 		return 0
 
 	case wmTrayCallback:
