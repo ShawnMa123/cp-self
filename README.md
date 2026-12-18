@@ -1,1 +1,72 @@
 # cp-self
+
+纯 Go 标准库（0 外部依赖、0 CGO、0 联网调用）实现的轻量级便携 Windows 原生剪切板管理器。
+
+- **便携隔离**：所有配置与历史数据仅保存在 `cp-self.exe` 同级目录 `cp-self-data/` 下（可用 `-data <路径>` 覆盖），绝不读写用户目录或注册表。
+- **全格式管理**：支持文本、富文本/HTML、图片截图（`CF_DIB`/`CF_DIBV5`/`PNG`，带缩略图、大图预览、另存 PNG）与文件列表（`CF_HDROP`）。
+
+## 离线编译（无需联网）
+
+环境要求：`Go 1.21+`（无需 Visual Studio / MinGW / C 编译器）。
+
+### Windows 本地编译
+
+双击或命令行运行 `build.bat`，或手动执行：
+
+```bat
+set CGO_ENABLED=0
+set GOPROXY=off
+set GOSUMDB=off
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o cp-self.exe ./cmd/cp-self
+```
+
+### Linux / macOS 交叉编译 Windows 程序
+
+```bash
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOPROXY=off GOSUMDB=off \
+  go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/cp-self.exe ./cmd/cp-self
+```
+
+运行全量测试与合规审计（零依赖、零联网 AST 检查、便携隔离检查）：
+
+```bash
+go test -v -race ./...
+```
+
+## 快捷键速查
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Alt+2`（默认，可自定义） | 全局呼出 / 隐藏主窗口 |
+| `↑` / `↓` / `PgUp` / `PgDn` | 移动选中项（不丢失搜索焦点） |
+| `Enter` / 双击 | 粘贴选中项（保留图片 / 富文本 / 文件原格式） |
+| `Shift+Enter` | 强制粘贴为纯文本（文件条目粘贴路径文本） |
+| `Ctrl+1` ~ `Ctrl+0` | 快捷直贴当前列表前 10 条（配合 `Shift` 纯文本粘贴） |
+| `Space`（搜索框为空时） / `F3` | 预览原图或完整正文（预览图中按 `S` 另存 PNG） |
+| `Ctrl+R` | 切换搜索模式（通配符布尔 / 纯子串包含 / 正则表达式） |
+| `Ctrl+P` | 置顶 / 取消置顶选中项 |
+| `Ctrl+E` | 编辑文本内容或为文本/图片添加备注标签 |
+| `Ctrl+S` | 选中图片时另存为 PNG 文件 |
+| `Ctrl+Del` | 删除选中条目 |
+| `Ctrl+,` | 打开热键录制与基础设置窗口 |
+| `Esc` | 优先清空搜索筛选，再次按下隐藏窗口 |
+
+## 搜索语法
+
+支持顶部按钮或 `Ctrl+R` 切换 3 种模式：
+
+- **通配符布尔（Wildcard，默认）**：空格隐式 `AND`，支持 `AND` / `OR` / `NOT` / `!`、`"引号短语"`、括号 `(...)`、`*` 和 `?` 通配符。
+- **纯子串包含（Contains）**：按字面原样匹配。
+- **正则表达式（RegEx）**：采用 RE2 线性正则引擎，默认忽略大小写（可点击 `[Aa]` 切换），支持实时语法错误提示与命中高亮。
+
+常用搜索前缀（可组合使用，如 `/img wechat`、`/f /r error\s+\d+`）：
+
+- `/f <词>`：全文深度搜索（扫描超过 4KB 的完整文本内容）
+- `/q <词>`：仅搜索自定义备注标签
+- `/r <正则>`：临时按正则表达式搜索（无需切换模式）
+- `/img`、`/txt`、`/file`：按图片、文本、文件类型筛选
+
+## 自定义热键与配置
+
+- **图形化录制**：右键系统托盘图标或点击主窗顶部「设置」打开热键设置窗口，点击热键框直接按下目标组合键，点击「保存并生效」立即热更新，冲突时自动提示并安全回滚。
+- **配置文件**：位于 `cp-self-data/config.json`，支持自定义全局热键、历史上限、排除进程（默认排除常见密码管理器）、复制正则过滤及终端进程粘贴键（如 `WindowsTerminal.exe`、`cmd.exe`、`powershell.exe`）。
