@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"cp-self/internal/clipboard"
 	"cp-self/internal/config"
 	"cp-self/internal/hotkey"
 	"cp-self/internal/imgcodec"
@@ -197,17 +198,23 @@ func previewWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 	case win32.WM_KEYDOWN:
 		vk := uint32(wp)
+		ctrl := win32.GetKeyState(hotkey.VKControl)&-32768 != 0
+		shift := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
 		switch vk {
 		case hotkey.VKEscape, hotkey.VKSpace, hotkey.VKF1 + 2:
 			a.closePreview()
 			return 0
+		case 'C':
+			if ctrl {
+				_ = clipboard.Restore(a.hwnd, a.store, &st.clip, shift)
+				return 0
+			}
 		case 'S':
 			if st.clip.Kind == model.KindImage {
 				a.saveSelectedImagePNG()
 				return 0
 			}
 		case hotkey.VKReturn:
-			shift := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
 			clip := st.clip
 			a.closePreview()
 			a.pasteClip(&clip, shift)

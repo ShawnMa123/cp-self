@@ -101,8 +101,9 @@ const (
 	WM_APP             = 0x8000
 
 	// Edit control notifications & messages
-	EN_CHANGE  = 0x0300
-	EM_SETSEL  = 0x00B1
+	EN_CHANGE      = 0x0300
+	EM_GETSEL      = 0x00B0
+	EM_SETSEL      = 0x00B1
 	EM_SETCUEBANNER = 0x1501
 
 	// Button & ComboBox messages

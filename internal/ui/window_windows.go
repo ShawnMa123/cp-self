@@ -32,6 +32,7 @@ const (
 
 	timerSearchDebounce = 2001
 	timerCompactCheck   = 2002
+	timerNoticeClear    = 2003
 
 	// Context menu command IDs
 	ctxPaste        = 3001
@@ -119,6 +120,7 @@ type App struct {
 
 	// Window behavior state
 	stayOpen     bool // toggled by right-sidebar pin button (ignores HideOnBlur)
+	noticeText   string
 	inModal      bool
 	importing    bool
 	importResult string
@@ -367,9 +369,9 @@ func (a *App) layout() {
 	}
 	a.bottomBarRect = win32.RECT{Left: bdr, Top: bottomTop, Right: contentRight, Bottom: h - bdr}
 
-	// Optional slim inline error banner ONLY when regex syntax is invalid (or async searching)
+	// Optional slim inline banner when regex syntax is invalid, searching, or showing brief feedback
 	errH := int32(0)
-	if a.compileErr != nil || a.searchingAsync {
+	if a.compileErr != nil || a.searchingAsync || a.noticeText != "" {
 		errH = t.Scale(20)
 	}
 	a.errorRect = win32.RECT{Left: bdr, Top: bottomTop - errH, Right: contentRight, Bottom: bottomTop}
@@ -703,6 +705,33 @@ func (a *App) pasteClip(clip *model.Clip, plainTextOnly bool) {
 		keys := a.cfg.PasteKeysForProcess(target.ProcessName)
 		_ = paste.SendKeyCombo(keys)
 	}
+}
+
+func (a *App) copySelectedToClipboard(plainTextOnly bool) {
+	clip, ok := a.selectedClip()
+	if !ok {
+		return
+	}
+	if err := clipboard.Restore(a.hwnd, a.store, clip, plainTextOnly); err != nil {
+		a.tray.ShowBalloon("cp-self 复制失败", err.Error(), true)
+		return
+	}
+	if !a.stayOpen {
+		a.hidePopup()
+		return
+	}
+	if plainTextOnly {
+		a.showBriefNotice("已复制纯文本到剪切板")
+	} else {
+		a.showBriefNotice("已复制到剪切板")
+	}
+}
+
+func (a *App) showBriefNotice(msg string) {
+	a.noticeText = msg
+	a.layout()
+	win32.InvalidateRect(a.hwnd, nil, false)
+	win32.SetTimer(a.hwnd, timerNoticeClear, 1200)
 }
 
 func (a *App) pasteIndex(idx int, plainTextOnly bool) {
@@ -1135,6 +1164,9 @@ func (a *App) paintErrorBanner(hdc uintptr) {
 	if a.compileErr != nil {
 		win32.SetTextColor(hdc, t.TextError)
 		win32.DrawText(hdc, a.compileErr.Error(), &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
+	} else if a.noticeText != "" {
+		win32.SetTextColor(hdc, t.Accent)
+		win32.DrawText(hdc, a.noticeText, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
 	} else if a.searchingAsync {
 		win32.SetTextColor(hdc, t.TextMuted)
 		win32.DrawText(hdc, "正在后台深度检索...", &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
@@ -1384,6 +1416,14 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 				_, _ = a.store.Prune()
 			}()
 			return 0
+		case timerNoticeClear:
+			win32.KillTimer(hwnd, timerNoticeClear)
+			if a.noticeText != "" {
+				a.noticeText = ""
+				a.layout()
+				win32.InvalidateRect(hwnd, nil, false)
+			}
+			return 0
 		}
 
 	case win32.WM_COMMAND:
@@ -1496,6 +1536,13 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			win32.InvalidateRect(hwnd, nil, false)
 			pt := win32.GetCursorPos()
 			a.showListContextMenu(pt.X, pt.Y)
+		}
+		return 0
+
+	case win32.WM_KEYDOWN:
+		if a.searchEdit != 0 {
+			win32.SetFocus(a.searchEdit)
+			return searchEditWndProc(a.searchEdit, msg, wp, lp)
 		}
 		return 0
 
@@ -1619,6 +1666,15 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 		if ctrl {
 			switch {
+			case vk == 'C':
+				// If the user highlighted text in the search box, let standard edit copy work.
+				// Otherwise, copy the currently selected clipboard entry to the system clipboard.
+				var selStart, selEnd uint32
+				win32.SendMessage(hwnd, win32.EM_GETSEL, uintptr(unsafe.Pointer(&selStart)), uintptr(unsafe.Pointer(&selEnd)))
+				if selStart == selEnd {
+					a.copySelectedToClipboard(shift)
+					return 0
+				}
 			case vk == 'R':
 				a.cycleSearchMode()
 				return 0
