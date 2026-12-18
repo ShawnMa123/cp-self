@@ -79,9 +79,15 @@ func GetStockObject(obj int32) uintptr {
 }
 
 func CreateFont(faceName string, heightPx, weight int32) uintptr {
+	return CreateFontRotated(faceName, heightPx, weight, 0)
+}
+
+func CreateFontRotated(faceName string, heightPx, weight, escapementTenthsDeg int32) uintptr {
 	var lf LOGFONTW
 	lf.LfHeight = -heightPx
 	lf.LfWeight = weight
+	lf.LfEscapement = escapementTenthsDeg
+	lf.LfOrientation = escapementTenthsDeg
 	lf.LfCharSet = DEFAULT_CHARSET
 	lf.LfQuality = CLEARTYPE_QUALITY
 	u16, _ := syscall.UTF16FromString(faceName)

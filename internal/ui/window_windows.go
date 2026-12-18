@@ -43,16 +43,33 @@ const (
 	ctxCopyPlain    = 3007
 	ctxDelete       = 3008
 	ctxClearFilters = 3009
+
+	// More menu ("...") command IDs
+	moreKindAll   = 3101
+	moreKindTxt   = 3102
+	moreKindImg   = 3103
+	moreKindFile  = 3104
+	moreModeWC    = 3111
+	moreModeSub   = 3112
+	moreModeRe    = 3113
+	moreCase      = 3114
+	moreSettings  = 3120
+	moreImportDB  = 3121
+	moreTheme     = 3122
+	morePause     = 3123
+	moreDataDir   = 3124
+	moreExit      = 3125
 )
 
-type toolbarBtn struct {
+type uiButton struct {
 	id    string
 	label string
 	rect  win32.RECT
 }
 
-// App coordinates the Win32 main popup window, search box, virtual list, tray icon,
-// clipboard listener, focus tracker, hotkeys, and sub-dialogs.
+// App coordinates the borderless Win32 quick-paste window, compact virtual list,
+// slim right sidebar, integrated bottom search bar, tray icon, clipboard listener,
+// focus tracker, hotkeys, and sub-dialogs.
 type App struct {
 	dataDir    string
 	configPath string
@@ -65,12 +82,12 @@ type App struct {
 	searchEdit uintptr
 	origEditWP uintptr
 
-	theme     *Theme
-	tray      *TrayIcon
-	hotkeys   *hotkey.Manager
-	listener  *clipboard.Listener
-	tracker   *focus.Tracker
-	thumbs    *thumbCache
+	theme    *Theme
+	tray     *TrayIcon
+	hotkeys  *hotkey.Manager
+	listener *clipboard.Listener
+	tracker  *focus.Tracker
+	thumbs   *thumbCache
 
 	// Search & list state
 	searchMode     config.SearchMode
@@ -92,12 +109,16 @@ type App struct {
 	asyncRes       search.QueryResult
 
 	// Layout regions
-	toolbarBtns []toolbarBtn
-	listRect    win32.RECT
-	statusRect  win32.RECT
-	hoverBtnID  string
+	buttons       []uiButton
+	listRect      win32.RECT
+	errorRect     win32.RECT
+	bottomBarRect win32.RECT
+	sidebarRect   win32.RECT
+	dragAreaRect  win32.RECT
+	hoverBtnID    string
 
-	// Modal / sub-window state
+	// Window behavior state
+	stayOpen     bool // toggled by right-sidebar pin button (ignores HideOnBlur)
 	inModal      bool
 	importing    bool
 	importResult string
@@ -198,7 +219,8 @@ func (a *App) createMainWindow() error {
 	if a.cfg.UI.AlwaysOnTop {
 		exStyle |= win32.WS_EX_TOPMOST
 	}
-	style := uint32(win32.WS_OVERLAPPED | win32.WS_CAPTION | win32.WS_SYSMENU | win32.WS_THICKFRAME | win32.WS_CLIPCHILDREN | win32.WS_VSCROLL)
+	// Frameless resizable popup (WM_NCCALCSIZE removes native caption while preserving resize & DWM shadow).
+	style := uint32(win32.WS_POPUP | win32.WS_THICKFRAME | win32.WS_CLIPCHILDREN)
 
 	w := int32(a.cfg.UI.Geometry.Width)
 	h := int32(a.cfg.UI.Geometry.Height)
@@ -216,15 +238,15 @@ func (a *App) createMainWindow() error {
 	a.hwnd = hwnd
 	dpi := win32.GetDpiForWindow(hwnd)
 	a.theme = NewTheme(a.cfg.UI.Theme, dpi)
-	win32.SetWindowDarkTitleBar(hwnd, a.theme.Mode == config.ThemeDark)
+	win32.EnableWindowShadow(hwnd)
 
-	// Create search Edit control
+	// Flat borderless Edit control integrated cleanly into the bottom search bar.
 	edit, err := win32.CreateWindowEx(
-		win32.WS_EX_CLIENTEDGE,
+		0,
 		"EDIT",
 		"",
 		win32.WS_CHILD|win32.WS_VISIBLE|win32.ES_LEFT|win32.ES_AUTOHSCROLL,
-		0, 0, 100, 28,
+		0, 0, 100, 22,
 		hwnd, ctrlIDSearchEdit, a.hInst, 0,
 	)
 	if err != nil {
@@ -234,7 +256,6 @@ func (a *App) createMainWindow() error {
 	win32.SendMessage(edit, win32.WM_SETFONT, a.theme.FontUI, 1)
 	a.setSearchCueBanner()
 
-	// Subclass search Edit to handle list navigation & shortcut keys seamlessly.
 	a.origEditWP = win32.SetWindowLongPtr(edit, win32.GWLP_WNDPROC, syscall.NewCallback(searchEditWndProc))
 
 	a.layout()
@@ -245,7 +266,7 @@ func (a *App) setSearchCueBanner() {
 	if a.searchEdit == 0 {
 		return
 	}
-	hint := "搜索剪切板历史 (/f 全文 · /q 标签 · /r 正则 · /img 图片)"
+	hint := "搜索"
 	ptr, err := syscall.UTF16PtrFromString(hint)
 	if err == nil {
 		win32.SendMessage(a.searchEdit, win32.EM_SETCUEBANNER, 1, uintptr(unsafe.Pointer(ptr)))
@@ -285,10 +306,13 @@ func (a *App) trayTooltip() string {
 func (a *App) rowHeight() int32 {
 	t := a.theme
 	lines := a.cfg.UI.LinesPerRow
-	if lines < 2 {
-		return t.Scale(46)
+	if lines <= 1 {
+		return t.Scale(24)
 	}
-	return t.Scale(int32(18 + lines*20))
+	if lines == 2 {
+		return t.Scale(37)
+	}
+	return t.Scale(int32(8 + lines*15))
 }
 
 func (a *App) layout() {
@@ -303,73 +327,118 @@ func (a *App) layout() {
 		return
 	}
 
-	pad := t.Scale(8)
-	barH := t.Scale(30)
-	searchH := t.Scale(30)
-	statusH := t.Scale(24)
+	bdr := int32(1)
+	sideW := t.Scale(22)
+	bottomH := t.Scale(34)
 
-	// Build top toolbar pill buttons
-	a.toolbarBtns = a.toolbarBtns[:0]
-	x := pad
-	y := pad
-	addLeft := func(id, label string, bw int32) {
-		a.toolbarBtns = append(a.toolbarBtns, toolbarBtn{
+	contentRight := w - bdr - sideW
+	if contentRight < t.Scale(120) {
+		contentRight = w - bdr
+	}
+
+	// Right slim vertical sidebar (close button, stay-open pin, draggable caption area)
+	a.sidebarRect = win32.RECT{Left: contentRight, Top: bdr, Right: w - bdr, Bottom: h - bdr}
+	btnH := t.Scale(24)
+
+	a.buttons = a.buttons[:0]
+	a.buttons = append(a.buttons,
+		uiButton{
+			id:    "close",
+			label: "×",
+			rect:  win32.RECT{Left: a.sidebarRect.Left, Top: a.sidebarRect.Top, Right: a.sidebarRect.Right, Bottom: a.sidebarRect.Top + btnH},
+		},
+		uiButton{
+			id:    "stay_open",
+			label: "»",
+			rect:  win32.RECT{Left: a.sidebarRect.Left, Top: a.sidebarRect.Top + btnH, Right: a.sidebarRect.Right, Bottom: a.sidebarRect.Top + btnH*2},
+		},
+	)
+	a.dragAreaRect = win32.RECT{
+		Left:   a.sidebarRect.Left,
+		Top:    a.sidebarRect.Top + btnH*2,
+		Right:  a.sidebarRect.Right,
+		Bottom: a.sidebarRect.Bottom,
+	}
+
+	// Bottom minimal search bar
+	bottomTop := h - bdr - bottomH
+	if bottomTop < bdr+t.Scale(40) {
+		bottomTop = bdr + t.Scale(40)
+	}
+	a.bottomBarRect = win32.RECT{Left: bdr, Top: bottomTop, Right: contentRight, Bottom: h - bdr}
+
+	// Optional slim inline error banner ONLY when regex syntax is invalid (or async searching)
+	errH := int32(0)
+	if a.compileErr != nil || a.searchingAsync {
+		errH = t.Scale(20)
+	}
+	a.errorRect = win32.RECT{Left: bdr, Top: bottomTop - errH, Right: contentRight, Bottom: bottomTop}
+
+	// Main virtual list fills the entire top area right down to the search bar
+	a.listRect = win32.RECT{Left: bdr, Top: bdr, Right: contentRight, Bottom: a.errorRect.Top}
+
+	// Bottom bar micro-buttons: left kind filter, right [mode] [Aa] [...]
+	padX := t.Scale(6)
+	ctlTop := a.bottomBarRect.Top + t.Scale(5)
+	ctlBot := a.bottomBarRect.Bottom - t.Scale(5)
+
+	kindW := t.Scale(28)
+	a.buttons = append(a.buttons, uiButton{
+		id:    "kind_cycle",
+		label: a.kindShortLabel(),
+		rect:  win32.RECT{Left: a.bottomBarRect.Left + padX, Top: ctlTop, Right: a.bottomBarRect.Left + padX + kindW, Bottom: ctlBot},
+	})
+
+	rx := a.bottomBarRect.Right - t.Scale(4)
+	addBottomRight := func(id, label string, bw int32) {
+		a.buttons = append(a.buttons, uiButton{
 			id:    id,
 			label: label,
-			rect:  win32.RECT{Left: x, Top: y, Right: x + bw, Bottom: y + barH - t.Scale(4)},
+			rect:  win32.RECT{Left: rx - bw, Top: ctlTop, Right: rx, Bottom: ctlBot},
 		})
-		x += bw + t.Scale(4)
+		rx -= bw + t.Scale(2)
 	}
-	addLeft("kind_all", "全部", t.Scale(44))
-	addLeft("kind_txt", "文本", t.Scale(44))
-	addLeft("kind_img", "图片", t.Scale(44))
-	addLeft("kind_file", "文件", t.Scale(44))
+	addBottomRight("more", "•••", t.Scale(28))
+	addBottomRight("case", "Aa", t.Scale(22))
+	addBottomRight("mode", a.modeShortLabel(), t.Scale(26))
 
-	// Right-aligned toolbar controls
-	rx := w - pad
-	addRight := func(id, label string, bw int32) {
-		a.toolbarBtns = append(a.toolbarBtns, toolbarBtn{
-			id:    id,
-			label: label,
-			rect:  win32.RECT{Left: rx - bw, Top: y, Right: rx, Bottom: y + barH - t.Scale(4)},
-		})
-		rx -= bw + t.Scale(4)
-	}
-	addRight("settings", "设置", t.Scale(44))
-	addRight("case", "Aa", t.Scale(34))
-	addRight("mode", a.modeButtonLabel(), t.Scale(68))
-
-	// Search Edit box
-	searchTop := y + barH + t.Scale(2)
-	if a.searchEdit != 0 {
-		win32.MoveWindow(a.searchEdit, pad, searchTop, w-pad*2, searchH, true)
+	// Seamless flat search edit vertically centered between kind button and right micro-buttons
+	editLeft := a.bottomBarRect.Left + padX + kindW + t.Scale(6)
+	editRight := rx - t.Scale(4)
+	editH := t.Scale(18)
+	editY := a.bottomBarRect.Top + (bottomH-editH)/2 + t.Scale(1)
+	if a.searchEdit != 0 && editRight > editLeft+t.Scale(40) {
+		win32.MoveWindow(a.searchEdit, editLeft, editY, editRight-editLeft, editH, true)
 	}
 
-	// List area & Status bar
-	listTop := searchTop + searchH + t.Scale(6)
-	statusTop := h - statusH
-	if statusTop < listTop+t.Scale(40) {
-		statusTop = listTop + t.Scale(40)
-	}
-	a.listRect = win32.RECT{Left: 0, Top: listTop, Right: w, Bottom: statusTop}
-	a.statusRect = win32.RECT{Left: 0, Top: statusTop, Right: w, Bottom: h}
-
-	a.updateScrollbar()
+	a.clampScroll()
 }
 
-func (a *App) modeButtonLabel() string {
+func (a *App) kindShortLabel() string {
+	switch a.kindFilter {
+	case model.KindText:
+		return "文"
+	case model.KindImage:
+		return "图"
+	case model.KindFiles:
+		return "档"
+	default:
+		return "全"
+	}
+}
+
+func (a *App) modeShortLabel() string {
 	switch a.searchMode {
 	case config.SearchModeRegex:
-		return ".* 正则"
+		return ".*"
 	case config.SearchModeContains:
-		return "Ab 包含"
+		return "Ab"
 	default:
-		return "* 通配"
+		return "*"
 	}
 }
 
 func (a *App) showPopup(forceKind model.ClipKind) {
-	// Capture active external window BEFORE bringing cp-self to foreground.
 	a.tracker.Capture()
 
 	if forceKind != 0 {
@@ -377,6 +446,7 @@ func (a *App) showPopup(forceKind model.ClipKind) {
 	}
 
 	a.positionPopup()
+	a.layout()
 	a.refreshResults(true)
 
 	insertAfter := win32.HWND_TOP
@@ -415,10 +485,10 @@ func (a *App) positionPopup() {
 	rc := win32.GetWindowRect(a.hwnd)
 	w := rc.Right - rc.Left
 	h := rc.Bottom - rc.Top
-	if w < 360 {
+	if w < 320 {
 		w = int32(a.cfg.UI.Geometry.Width)
 	}
-	if h < 300 {
+	if h < 260 {
 		h = int32(a.cfg.UI.Geometry.Height)
 	}
 
@@ -437,12 +507,11 @@ func (a *App) positionPopup() {
 			x = work.Left + (work.Right-work.Left-w)/2
 			y = work.Top + (work.Bottom-work.Top-h)/2
 		}
-	default: // cursor
+	default:
 		x = pt.X - w/2
 		y = pt.Y + 14
 	}
 
-	// Clamp cleanly within monitor work area.
 	if x+w > work.Right {
 		x = work.Right - w
 	}
@@ -463,7 +532,7 @@ func (a *App) saveWindowGeometry() {
 	rc := win32.GetWindowRect(a.hwnd)
 	w := int(rc.Right - rc.Left)
 	h := int(rc.Bottom - rc.Top)
-	if w >= 360 && h >= 300 {
+	if w >= 320 && h >= 260 {
 		a.cfg.UI.Geometry.X = int(rc.Left)
 		a.cfg.UI.Geometry.Y = int(rc.Top)
 		a.cfg.UI.Geometry.Width = w
@@ -489,8 +558,6 @@ func (a *App) refreshResults(resetSelection bool) {
 		KindFilter:    a.kindFilter,
 	}
 
-	// Run potentially heavy queries (/f full-text disk scan or RegEx over large history)
-	// asynchronously so typing never blocks the Win32 UI thread.
 	qTrim := strings.TrimLeft(a.searchQuery, " \t")
 	isHeavy := opts.FullText ||
 		strings.HasPrefix(qTrim, "/f") || strings.HasPrefix(qTrim, `\f`) ||
@@ -498,7 +565,8 @@ func (a *App) refreshResults(resetSelection bool) {
 
 	if isHeavy && a.hwnd != 0 && qTrim != "" {
 		a.searchingAsync = true
-		win32.InvalidateRect(a.hwnd, &a.statusRect, false)
+		a.layout()
+		win32.InvalidateRect(a.hwnd, nil, false)
 		query := a.searchQuery
 		go func() {
 			res := search.Execute(ctx, clips, query, opts, a.store.ReadFullText)
@@ -521,9 +589,14 @@ func (a *App) refreshResults(resetSelection bool) {
 }
 
 func (a *App) applySearchResult(res search.QueryResult, resetSelection bool) {
+	hadBanner := a.compileErr != nil || a.searchingAsync
 	a.results = res.Items
 	a.totalClips = res.TotalClips
 	a.compileErr = res.CompileErr
+	hasBanner := a.compileErr != nil || a.searchingAsync
+	if hadBanner != hasBanner {
+		a.layout()
+	}
 
 	if resetSelection || a.selectedIdx >= len(a.results) {
 		if len(a.results) > 0 {
@@ -537,7 +610,7 @@ func (a *App) applySearchResult(res search.QueryResult, resetSelection bool) {
 	}
 
 	a.ensureSelectedVisible()
-	a.updateScrollbar()
+	a.clampScroll()
 	if a.hwnd != 0 {
 		win32.InvalidateRect(a.hwnd, nil, false)
 	}
@@ -555,15 +628,8 @@ func (a *App) visibleRowCount() int {
 	return n
 }
 
-func (a *App) updateScrollbar() {
-	if a.hwnd == 0 {
-		return
-	}
+func (a *App) clampScroll() {
 	page := a.visibleRowCount()
-	maxIdx := len(a.results) - 1
-	if maxIdx < 0 {
-		maxIdx = 0
-	}
 	maxScroll := len(a.results) - page
 	if maxScroll < 0 {
 		maxScroll = 0
@@ -574,15 +640,6 @@ func (a *App) updateScrollbar() {
 	if a.scrollTop < 0 {
 		a.scrollTop = 0
 	}
-	si := win32.SCROLLINFO{
-		CbSize: uint32(unsafe.Sizeof(win32.SCROLLINFO{})),
-		FMask:  win32.SIF_RANGE | win32.SIF_PAGE | win32.SIF_POS,
-		NMin:   0,
-		NMax:   int32(maxIdx),
-		NPage:  uint32(page),
-		NPos:   int32(a.scrollTop),
-	}
-	win32.SetScrollInfo(a.hwnd, win32.SB_VERT, &si, true)
 }
 
 func (a *App) ensureSelectedVisible() {
@@ -595,9 +652,7 @@ func (a *App) ensureSelectedVisible() {
 	} else if a.selectedIdx >= a.scrollTop+page {
 		a.scrollTop = a.selectedIdx - page + 1
 	}
-	if a.scrollTop < 0 {
-		a.scrollTop = 0
-	}
+	a.clampScroll()
 }
 
 func (a *App) moveSelection(delta int) {
@@ -616,7 +671,6 @@ func (a *App) moveSelection(delta int) {
 		a.selectedIdx = len(a.results) - 1
 	}
 	a.ensureSelectedVisible()
-	a.updateScrollbar()
 	win32.InvalidateRect(a.hwnd, nil, false)
 }
 
@@ -632,7 +686,9 @@ func (a *App) pasteClip(clip *model.Clip, plainTextOnly bool) {
 	if clip == nil {
 		return
 	}
-	a.hidePopup()
+	if !a.stayOpen {
+		a.hidePopup()
+	}
 
 	if err := clipboard.Restore(a.hwnd, a.store, clip, plainTextOnly); err != nil {
 		a.tray.ShowBalloon("cp-self 粘贴失败", err.Error(), true)
@@ -667,6 +723,21 @@ func (a *App) pasteLatestPlainGlobal() {
 	a.pasteClip(&c, true)
 }
 
+func (a *App) cycleKindFilter() {
+	switch a.kindFilter {
+	case 0:
+		a.kindFilter = model.KindText
+	case model.KindText:
+		a.kindFilter = model.KindImage
+	case model.KindImage:
+		a.kindFilter = model.KindFiles
+	default:
+		a.kindFilter = 0
+	}
+	a.layout()
+	a.refreshResults(true)
+}
+
 func (a *App) cycleSearchMode() {
 	switch a.searchMode {
 	case config.SearchModeWildcard:
@@ -697,7 +768,6 @@ func (a *App) applyTheme(mode config.ThemeMode) {
 	if old != nil {
 		old.Destroy()
 	}
-	win32.SetWindowDarkTitleBar(a.hwnd, a.theme.Mode == config.ThemeDark)
 	if a.searchEdit != 0 {
 		win32.SendMessage(a.searchEdit, win32.WM_SETFONT, a.theme.FontUI, 1)
 	}
@@ -748,6 +818,104 @@ func (a *App) saveSelectedImagePNG() {
 		return
 	}
 	a.tray.ShowBalloon("cp-self 图片已保存", filepath.Base(dstPath), false)
+}
+
+func (a *App) showMoreMenu() {
+	hMenu := win32.CreatePopupMenu()
+	defer win32.DestroyMenu(hMenu)
+
+	chk := func(on bool) uint32 {
+		if on {
+			return win32.MF_STRING | win32.MF_CHECKED
+		}
+		return win32.MF_STRING
+	}
+
+	win32.AppendMenu(hMenu, chk(a.kindFilter == 0), moreKindAll, fmt.Sprintf("显示全部 (%d)", a.totalClips))
+	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindText), moreKindTxt, "仅看文本 (/txt)")
+	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindImage), moreKindImg, "仅看图片 (/img)")
+	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindFiles), moreKindFile, "仅看文件 (/file)")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+
+	win32.AppendMenu(hMenu, chk(a.searchMode == config.SearchModeWildcard), moreModeWC, "通配符布尔搜索 (*)")
+	win32.AppendMenu(hMenu, chk(a.searchMode == config.SearchModeContains), moreModeSub, "纯子串包含搜索 (Ab)")
+	win32.AppendMenu(hMenu, chk(a.searchMode == config.SearchModeRegex), moreModeRe, "正则表达式搜索 (.*) \tCtrl+R")
+	win32.AppendMenu(hMenu, chk(a.caseSensitive), moreCase, "区分大小写 (Aa)")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+
+	win32.AppendMenu(hMenu, win32.MF_STRING, moreSettings, "热键与设置...\tCtrl+,")
+	importFlags := uint32(win32.MF_STRING)
+	if a.importing {
+		importFlags |= win32.MF_GRAYED
+	}
+	win32.AppendMenu(hMenu, importFlags, moreImportDB, "导入 SQLite 历史库 (.db)...")
+	themeLabel := "切换为深色主题"
+	if a.theme.Mode == config.ThemeDark {
+		themeLabel = "切换为浅色主题"
+	}
+	win32.AppendMenu(hMenu, win32.MF_STRING, moreTheme, themeLabel)
+	pauseLabel := "暂停剪切板监听"
+	if a.listener != nil && a.listener.IsPaused() {
+		pauseLabel = "恢复剪切板监听"
+	}
+	win32.AppendMenu(hMenu, chk(a.listener != nil && a.listener.IsPaused()), morePause, pauseLabel)
+	win32.AppendMenu(hMenu, win32.MF_STRING, moreDataDir, "打开便携数据目录")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+	win32.AppendMenu(hMenu, win32.MF_STRING, moreExit, "退出 cp-self")
+
+	pt := win32.GetCursorPos()
+	a.inModal = true
+	cmd := win32.TrackPopupMenu(hMenu, win32.TPM_LEFTALIGN|win32.TPM_RIGHTBUTTON|win32.TPM_RETURNCMD, pt.X, pt.Y, a.hwnd)
+	a.inModal = false
+
+	switch cmd {
+	case moreKindAll:
+		a.kindFilter = 0
+		a.layout()
+		a.refreshResults(true)
+	case moreKindTxt:
+		a.kindFilter = model.KindText
+		a.layout()
+		a.refreshResults(true)
+	case moreKindImg:
+		a.kindFilter = model.KindImage
+		a.layout()
+		a.refreshResults(true)
+	case moreKindFile:
+		a.kindFilter = model.KindFiles
+		a.layout()
+		a.refreshResults(true)
+	case moreModeWC:
+		a.searchMode = config.SearchModeWildcard
+		a.layout()
+		a.refreshResults(true)
+	case moreModeSub:
+		a.searchMode = config.SearchModeContains
+		a.layout()
+		a.refreshResults(true)
+	case moreModeRe:
+		a.searchMode = config.SearchModeRegex
+		a.layout()
+		a.refreshResults(true)
+	case moreCase:
+		a.caseSensitive = !a.caseSensitive
+		a.refreshResults(true)
+	case moreSettings:
+		a.openSettingsDialog()
+	case moreImportDB:
+		a.startImportDBDialog()
+	case moreTheme:
+		a.toggleTheme()
+	case morePause:
+		if a.listener != nil {
+			a.listener.SetPaused(!a.listener.IsPaused())
+			a.tray.UpdateTooltip(a.trayTooltip())
+		}
+	case moreDataDir:
+		win32.ShellOpenFolder(a.dataDir)
+	case moreExit:
+		win32.PostQuitMessage(0)
+	}
 }
 
 func (a *App) showListContextMenu(screenX, screenY int32) {
@@ -827,9 +995,9 @@ func (a *App) showTrayMenu() {
 		pauseText = "恢复剪切板监听"
 	}
 	win32.AppendMenu(hMenu, pauseFlags, trayMenuPause, pauseText)
-	themeText := "切换为浅色主题"
-	if a.theme.Mode == config.ThemeLight {
-		themeText = "切换为深色主题"
+	themeText := "切换为深色主题"
+	if a.theme.Mode == config.ThemeDark {
+		themeText = "切换为浅色主题"
 	}
 	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuTheme, themeText)
 	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuDataDir, "打开便携数据目录 (cp-self-data)")
@@ -869,6 +1037,7 @@ func (a *App) clearSearchAndFilters() {
 	if a.searchEdit != 0 {
 		win32.SetWindowText(a.searchEdit, "")
 	}
+	a.layout()
 	a.refreshResults(true)
 }
 
@@ -920,7 +1089,6 @@ func (a *App) paintMain(hwnd uintptr) {
 		return
 	}
 
-	// Double-buffer entire client area to eliminate flicker.
 	memDC := win32.CreateCompatibleDC(hdc)
 	bmp := win32.CreateCompatibleBitmap(hdc, w, h)
 	oldBmp := win32.SelectObject(memDC, bmp)
@@ -933,126 +1101,161 @@ func (a *App) paintMain(hwnd uintptr) {
 	t := a.theme
 	win32.FillRect(memDC, &cr, t.BrBgMain)
 
-	// Paint top toolbar buttons
-	a.paintToolbar(memDC)
-
-	// Paint virtual list
+	// 1. Main compact zebra-striped virtual list
 	a.paintList(memDC, a.listRect)
 
-	// Paint bottom status bar
-	a.paintStatusBar(memDC)
+	// 2. Optional inline error / searching banner right above bottom search bar
+	if a.errorRect.Bottom > a.errorRect.Top {
+		a.paintErrorBanner(memDC)
+	}
+
+	// 3. Minimal integrated bottom search bar
+	a.paintBottomBar(memDC)
+
+	// 4. Right slim vertical sidebar (close, pin, vertical cp-self label)
+	a.paintSidebar(memDC)
+
+	// 5. Crisp 1px outer frame around the frameless window
+	win32.FrameRect(memDC, &cr, t.BrBorder)
 
 	win32.BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, win32.SRCCOPY)
 }
 
-func (a *App) paintToolbar(hdc uintptr) {
+func (a *App) paintErrorBanner(hdc uintptr) {
 	t := a.theme
+	rc := a.errorRect
+	win32.FillRect(hdc, &rc, t.BrBgSurface)
+	oldPen := win32.SelectObject(hdc, t.PenSubtle)
+	win32.DrawLine(hdc, rc.Left, rc.Top, rc.Right, rc.Top)
+	win32.SelectObject(hdc, oldPen)
+
 	win32.SetBkMode(hdc, win32.TRANSPARENT)
 	win32.SelectObject(hdc, t.FontSmall)
-
-	for _, btn := range a.toolbarBtns {
-		active := a.isToolbarBtnActive(btn.id)
-		hovered := btn.id == a.hoverBtnID
-		bg := t.BrBgSurface
-		fg := t.TextMuted
-		if active {
-			bg = t.BrAccent
-			fg = t.TextAccent
-		} else if hovered {
-			bg = t.BrRowHover
-			fg = t.TextPrimary
-		}
-		rc := btn.rect
-		win32.FillRect(hdc, &rc, bg)
-		if !active {
-			win32.FrameRect(hdc, &rc, t.BrBorder)
-		}
-		win32.SetTextColor(hdc, fg)
-		win32.DrawText(hdc, btn.label, &rc, win32.DT_CENTER|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
+	textRc := win32.RECT{Left: rc.Left + t.Scale(8), Top: rc.Top, Right: rc.Right - t.Scale(8), Bottom: rc.Bottom}
+	if a.compileErr != nil {
+		win32.SetTextColor(hdc, t.TextError)
+		win32.DrawText(hdc, a.compileErr.Error(), &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
+	} else if a.searchingAsync {
+		win32.SetTextColor(hdc, t.TextMuted)
+		win32.DrawText(hdc, "正在后台深度检索...", &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
 	}
 }
 
-func (a *App) isToolbarBtnActive(id string) bool {
-	switch id {
-	case "kind_all":
-		return a.kindFilter == 0
-	case "kind_txt":
-		return a.kindFilter == model.KindText
-	case "kind_img":
-		return a.kindFilter == model.KindImage
-	case "kind_file":
-		return a.kindFilter == model.KindFiles
-	case "case":
-		return a.caseSensitive
-	case "mode":
-		return a.searchMode == config.SearchModeRegex
-	default:
-		return false
-	}
-}
-
-func (a *App) handleToolbarClick(id string) {
-	switch id {
-	case "kind_all":
-		a.kindFilter = 0
-		a.refreshResults(true)
-	case "kind_txt":
-		a.kindFilter = model.KindText
-		a.refreshResults(true)
-	case "kind_img":
-		a.kindFilter = model.KindImage
-		a.refreshResults(true)
-	case "kind_file":
-		a.kindFilter = model.KindFiles
-		a.refreshResults(true)
-	case "mode":
-		a.cycleSearchMode()
-	case "case":
-		a.caseSensitive = !a.caseSensitive
-		a.refreshResults(true)
-	case "settings":
-		a.openSettingsDialog()
-	}
-	if a.searchEdit != 0 && !a.inModal {
-		win32.SetFocus(a.searchEdit)
-	}
-}
-
-func (a *App) paintStatusBar(hdc uintptr) {
+func (a *App) paintBottomBar(hdc uintptr) {
 	t := a.theme
-	rc := a.statusRect
+	rc := a.bottomBarRect
 	win32.FillRect(hdc, &rc, t.BrBgSurface)
-	oldPen := win32.SelectObject(hdc, t.PenBorder)
+	oldPen := win32.SelectObject(hdc, t.PenSubtle)
 	win32.DrawLine(hdc, rc.Left, rc.Top, rc.Right, rc.Top)
 	win32.SelectObject(hdc, oldPen)
 
 	win32.SetBkMode(hdc, win32.TRANSPARENT)
 	win32.SelectObject(hdc, t.FontSmall)
 
-	textRc := win32.RECT{
-		Left:   rc.Left + t.Scale(8),
-		Top:    rc.Top,
-		Right:  rc.Right - t.Scale(8),
-		Bottom: rc.Bottom,
+	for _, btn := range a.buttons {
+		if btn.id == "close" || btn.id == "stay_open" {
+			continue
+		}
+		active := a.isButtonActive(btn.id)
+		hovered := btn.id == a.hoverBtnID
+		brc := btn.rect
+		fg := t.TextMuted
+		if active {
+			win32.FillRect(hdc, &brc, t.BrRowSel)
+			fg = t.Accent
+		} else if hovered {
+			win32.FillRect(hdc, &brc, t.BrRowHover)
+			fg = t.TextPrimary
+		}
+		win32.SetTextColor(hdc, fg)
+		win32.DrawText(hdc, btn.label, &brc, win32.DT_CENTER|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
 	}
-	if a.compileErr != nil {
-		win32.SetTextColor(hdc, t.TextError)
-		win32.DrawText(hdc, a.compileErr.Error(), &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
-		return
-	}
-
-	win32.SetTextColor(hdc, t.TextMuted)
-	prefix := ""
-	if a.searchingAsync {
-		prefix = "正在检索... · "
-	}
-	status := fmt.Sprintf("%s%d / %d 条 · Enter 粘贴 · Shift+Enter 纯文本 · F3 预览 · Ctrl+R 切搜索", prefix, len(a.results), a.totalClips)
-	win32.DrawText(hdc, status, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 }
 
-func (a *App) hitTestToolbar(x, y int32) string {
-	for _, btn := range a.toolbarBtns {
-		if x >= btn.rect.Left && x <= btn.rect.Right && y >= btn.rect.Top && y <= btn.rect.Bottom {
+func (a *App) paintSidebar(hdc uintptr) {
+	t := a.theme
+	rc := a.sidebarRect
+	win32.FillRect(hdc, &rc, t.BrBgSidebar)
+	oldPen := win32.SelectObject(hdc, t.PenSubtle)
+	win32.DrawLine(hdc, rc.Left, rc.Top, rc.Left, rc.Bottom)
+	win32.SelectObject(hdc, oldPen)
+
+	win32.SetBkMode(hdc, win32.TRANSPARENT)
+	win32.SelectObject(hdc, t.FontUI)
+
+	for _, btn := range a.buttons {
+		if btn.id != "close" && btn.id != "stay_open" {
+			continue
+		}
+		brc := btn.rect
+		hovered := btn.id == a.hoverBtnID
+		fg := t.TextMuted
+		if btn.id == "close" && hovered {
+			win32.FillRect(hdc, &brc, t.BrCloseHover)
+			fg = t.TextAccent
+		} else if btn.id == "stay_open" && a.stayOpen {
+			win32.FillRect(hdc, &brc, t.BrRowSel)
+			fg = t.Accent
+		} else if hovered {
+			win32.FillRect(hdc, &brc, t.BrRowHover)
+			fg = t.TextPrimary
+		}
+		win32.SetTextColor(hdc, fg)
+		win32.DrawText(hdc, btn.label, &brc, win32.DT_CENTER|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
+	}
+
+	// Vertical subtle brand label ("cp-self") in the draggable right sidebar
+	if a.dragAreaRect.Bottom-a.dragAreaRect.Top > t.Scale(80) {
+		win32.SelectObject(hdc, t.FontVert)
+		win32.SetTextColor(hdc, t.TextIndex)
+		// 2700 tenths-deg rotates text 90° clockwise; draw centered horizontally in sidebar
+		tx := a.dragAreaRect.Right - t.Scale(4)
+		ty := a.dragAreaRect.Top + t.Scale(14)
+		win32.TextOut(hdc, tx, ty, "cp-self")
+	}
+}
+
+func (a *App) isButtonActive(id string) bool {
+	switch id {
+	case "kind_cycle":
+		return a.kindFilter != 0
+	case "mode":
+		return a.searchMode == config.SearchModeRegex
+	case "case":
+		return a.caseSensitive
+	case "stay_open":
+		return a.stayOpen
+	default:
+		return false
+	}
+}
+
+func (a *App) handleButtonClick(id string) {
+	switch id {
+	case "close":
+		a.hidePopup()
+		return
+	case "stay_open":
+		a.stayOpen = !a.stayOpen
+		win32.InvalidateRect(a.hwnd, &a.sidebarRect, false)
+	case "kind_cycle":
+		a.cycleKindFilter()
+	case "mode":
+		a.cycleSearchMode()
+	case "case":
+		a.caseSensitive = !a.caseSensitive
+		a.refreshResults(true)
+	case "more":
+		a.showMoreMenu()
+	}
+	if a.searchEdit != 0 && !a.inModal && win32.IsWindowVisible(a.hwnd) {
+		win32.SetFocus(a.searchEdit)
+	}
+}
+
+func (a *App) hitTestButton(x, y int32) string {
+	for _, btn := range a.buttons {
+		if x >= btn.rect.Left && x < btn.rect.Right && y >= btn.rect.Top && y < btn.rect.Bottom {
 			return btn.id
 		}
 	}
@@ -1074,19 +1277,78 @@ func (a *App) hitTestRow(x, y int32) int {
 	return idx
 }
 
+func (a *App) hitTestNonClient(hwnd uintptr, screenX, screenY int32) uintptr {
+	rc := win32.GetWindowRect(hwnd)
+	x := screenX - rc.Left
+	y := screenY - rc.Top
+	w := rc.Right - rc.Left
+	h := rc.Bottom - rc.Top
+	edge := a.theme.Scale(5)
+	tight := int32(2)
+
+	// Allow easy clicking on sidebar/bottom buttons except on the outermost 2px resize border.
+	if x >= tight && x < w-tight && y >= tight && y < h-tight {
+		if a.hitTestButton(x, y) != "" {
+			return win32.HTCLIENT
+		}
+	}
+
+	left := x < edge
+	right := x >= w-edge
+	top := y < edge
+	bottom := y >= h-edge
+
+	switch {
+	case top && left:
+		return win32.HTTOPLEFT
+	case top && right:
+		return win32.HTTOPRIGHT
+	case bottom && left:
+		return win32.HTBOTTOMLEFT
+	case bottom && right:
+		return win32.HTBOTTOMRIGHT
+	case left:
+		return win32.HTLEFT
+	case right:
+		return win32.HTRIGHT
+	case top:
+		return win32.HTTOP
+	case bottom:
+		return win32.HTBOTTOM
+	}
+
+	// Draggable right vertical sidebar area below the two sidebar buttons
+	if x >= a.dragAreaRect.Left && x < a.dragAreaRect.Right && y >= a.dragAreaRect.Top && y < a.dragAreaRect.Bottom {
+		return win32.HTCAPTION
+	}
+	return win32.HTCLIENT
+}
+
 func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	a := activeApp
 	if a == nil {
 		return win32.DefWindowProc(hwnd, msg, wp, lp)
 	}
 
-	// Handle single-instance wakeup broadcast message.
 	if a.instance != nil && a.instance.WakeupMsg != 0 && msg == a.instance.WakeupMsg {
 		a.showPopup(0)
 		return 0
 	}
 
 	switch msg {
+	case win32.WM_NCCALCSIZE:
+		if wp != 0 {
+			return 0
+		}
+		return 0
+
+	case win32.WM_NCHITTEST:
+		if a.theme != nil {
+			sx := win32.GET_X_LPARAM(lp)
+			sy := win32.GET_Y_LPARAM(lp)
+			return a.hitTestNonClient(hwnd, sx, sy)
+		}
+
 	case win32.WM_CLIPBOARDUPDATE:
 		if a.listener != nil {
 			a.listener.HandleClipboardUpdate()
@@ -1153,7 +1415,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 	case win32.WM_GETMINMAXINFO:
 		if lp != 0 && a.theme != nil {
-			win32.WriteMinMaxTrackSize(lp, a.theme.Scale(380), a.theme.Scale(320))
+			win32.WriteMinMaxTrackSize(lp, a.theme.Scale(320), a.theme.Scale(260))
 		}
 		return 0
 
@@ -1173,7 +1435,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 	case win32.WM_ACTIVATE:
 		if win32.LOWORD(wp) == win32.WA_INACTIVE {
-			if a.cfg.UI.HideOnBlur && !a.inModal && a.previewHwnd == 0 {
+			if a.cfg.UI.HideOnBlur && !a.stayOpen && !a.inModal && a.previewHwnd == 0 {
 				a.hidePopup()
 			}
 		}
@@ -1183,7 +1445,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		x := win32.GET_X_LPARAM(lp)
 		y := win32.GET_Y_LPARAM(lp)
 		win32.TrackMouseLeave(hwnd)
-		btnID := a.hitTestToolbar(x, y)
+		btnID := a.hitTestButton(x, y)
 		rowIdx := a.hitTestRow(x, y)
 		if btnID != a.hoverBtnID || rowIdx != a.hoverIdx {
 			a.hoverBtnID = btnID
@@ -1203,8 +1465,8 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case win32.WM_LBUTTONDOWN:
 		x := win32.GET_X_LPARAM(lp)
 		y := win32.GET_Y_LPARAM(lp)
-		if btnID := a.hitTestToolbar(x, y); btnID != "" {
-			a.handleToolbarClick(btnID)
+		if btnID := a.hitTestButton(x, y); btnID != "" {
+			a.handleButtonClick(btnID)
 			return 0
 		}
 		if idx := a.hitTestRow(x, y); idx >= 0 {
@@ -1245,31 +1507,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		} else {
 			a.scrollTop += step
 		}
-		a.updateScrollbar()
-		win32.InvalidateRect(hwnd, nil, false)
-		return 0
-
-	case win32.WM_VSCROLL:
-		code := win32.LOWORD(wp)
-		page := a.visibleRowCount()
-		switch code {
-		case win32.SB_LINEUP:
-			a.scrollTop--
-		case win32.SB_LINEDOWN:
-			a.scrollTop++
-		case win32.SB_PAGEUP:
-			a.scrollTop -= page
-		case win32.SB_PAGEDOWN:
-			a.scrollTop += page
-		case win32.SB_THUMBTRACK:
-			var si win32.SCROLLINFO
-			si.CbSize = uint32(unsafe.Sizeof(si))
-			si.FMask = win32.SIF_TRACKPOS
-			if win32.GetScrollInfo(hwnd, win32.SB_VERT, &si) {
-				a.scrollTop = int(si.NTrackPos)
-			}
-		}
-		a.updateScrollbar()
+		a.clampScroll()
 		win32.InvalidateRect(hwnd, nil, false)
 		return 0
 
@@ -1408,7 +1646,6 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 	}
 
-	// Suppress beep on handled Return/Escape WM_CHAR
 	if msg == win32.WM_CHAR {
 		if uint32(wp) == hotkey.VKReturn || uint32(wp) == hotkey.VKEscape {
 			return 0

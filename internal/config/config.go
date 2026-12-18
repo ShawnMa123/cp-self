@@ -171,13 +171,13 @@ func Default() *Config {
 			UpdateTimestampOnPaste: false,
 		},
 		UI: UIConfig{
-			Theme:       ThemeDark,
+			Theme:       ThemeLight,
 			LinesPerRow: 2,
 			AlwaysOnTop: true,
 			HideOnBlur:  true,
 			Geometry: WindowGeometry{
-				Width:        560,
-				Height:       640,
+				Width:        460,
+				Height:       540,
 				PositionMode: PositionCursor,
 			},
 		},
@@ -301,18 +301,18 @@ func (c *Config) normalize() {
 	switch c.UI.Theme {
 	case ThemeDark, ThemeLight:
 	default:
-		c.UI.Theme = ThemeDark
+		c.UI.Theme = ThemeLight
 	}
 	if c.UI.LinesPerRow < 1 {
 		c.UI.LinesPerRow = 1
 	} else if c.UI.LinesPerRow > 5 {
 		c.UI.LinesPerRow = 5
 	}
-	if c.UI.Geometry.Width < 360 {
-		c.UI.Geometry.Width = 560
+	if c.UI.Geometry.Width < 320 {
+		c.UI.Geometry.Width = 460
 	}
-	if c.UI.Geometry.Height < 300 {
-		c.UI.Geometry.Height = 640
+	if c.UI.Geometry.Height < 260 {
+		c.UI.Geometry.Height = 540
 	}
 	switch c.UI.Geometry.PositionMode {
 	case PositionCursor, PositionCenter, PositionLast:

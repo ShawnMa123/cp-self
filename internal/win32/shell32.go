@@ -17,8 +17,9 @@ var (
 	procGetSaveFileName = comdlg32.NewProc("GetSaveFileNameW")
 	procGetOpenFileName = comdlg32.NewProc("GetOpenFileNameW")
 
-	dwmapi                    = syscall.NewLazyDLL("dwmapi.dll")
-	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+	dwmapi                           = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmSetWindowAttribute        = dwmapi.NewProc("DwmSetWindowAttribute")
+	procDwmExtendFrameIntoClientArea = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 )
 
 func ShellNotifyIcon(msg uint32, nid *NOTIFYICONDATAW) bool {
@@ -135,4 +136,13 @@ func SetWindowDarkTitleBar(hwnd uintptr, dark bool) {
 		uintptr(unsafe.Pointer(&val)),
 		unsafe.Sizeof(val),
 	)
+}
+
+// EnableWindowShadow adds a subtle native DWM drop shadow to frameless popup windows.
+func EnableWindowShadow(hwnd uintptr) {
+	if hwnd == 0 || procDwmExtendFrameIntoClientArea.Find() != nil {
+		return
+	}
+	m := MARGINS{CxLeftWidth: 0, CxRightWidth: 0, CyTopHeight: 0, CyBottomHeight: 1}
+	procDwmExtendFrameIntoClientArea.Call(hwnd, uintptr(unsafe.Pointer(&m)))
 }

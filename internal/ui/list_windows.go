@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"strings"
-	"time"
 
 	"cp-self/internal/imgcodec"
 	"cp-self/internal/model"
@@ -59,7 +58,7 @@ func (c *thumbCache) clear() {
 	clear(c.items)
 }
 
-// paintList renders the double-buffered virtual clip list inside listRect.
+// paintList renders the compact, zebra-striped virtual clip list and slim overlay scrollbar.
 func (a *App) paintList(hdc uintptr, listRect win32.RECT) {
 	t := a.theme
 	win32.FillRect(hdc, &listRect, t.BrBgMain)
@@ -71,14 +70,14 @@ func (a *App) paintList(hdc uintptr, listRect win32.RECT) {
 
 	if len(a.results) == 0 {
 		win32.SetBkMode(hdc, win32.TRANSPARENT)
-		win32.SelectObject(hdc, t.FontUI)
+		win32.SelectObject(hdc, t.FontSmall)
 		win32.SetTextColor(hdc, t.TextMuted)
-		msg := "暂无匹配的剪切板历史记录"
+		msg := "无匹配项"
 		if a.searchQuery == "" && a.kindFilter == 0 {
 			msg = "剪切板历史为空 — 复制文本、截图或文件即可自动记录"
 		}
 		rc := listRect
-		rc.Top += t.Scale(40)
+		rc.Top += t.Scale(32)
 		win32.DrawText(hdc, msg, &rc, win32.DT_CENTER|win32.DT_NOPREFIX)
 		return
 	}
@@ -94,19 +93,68 @@ func (a *App) paintList(hdc uintptr, listRect win32.RECT) {
 		end = len(a.results)
 	}
 
+	needScroll := len(a.results) > a.visibleRowCount()
+	contentRight := listRect.Right
+	if needScroll {
+		contentRight -= t.Scale(6)
+	}
+
 	for idx := start; idx < end; idx++ {
 		top := listRect.Top + int32(idx-start)*rowH
 		if top >= listRect.Bottom {
 			break
 		}
+		bottom := top + rowH
+		if bottom > listRect.Bottom {
+			bottom = listRect.Bottom
+		}
 		rowRc := win32.RECT{
 			Left:   listRect.Left,
 			Top:    top,
-			Right:  listRect.Right,
-			Bottom: top + rowH,
+			Right:  contentRight,
+			Bottom: bottom,
 		}
 		a.paintRow(hdc, idx, &a.results[idx], rowRc)
 	}
+
+	// Draw ultra-slim scrollbar track & thumb when list overflows.
+	if needScroll {
+		a.paintSlimScrollbar(hdc, listRect)
+	}
+}
+
+func (a *App) paintSlimScrollbar(hdc uintptr, listRect win32.RECT) {
+	t := a.theme
+	total := len(a.results)
+	page := a.visibleRowCount()
+	if total <= page || page <= 0 {
+		return
+	}
+	trackH := listRect.Bottom - listRect.Top - t.Scale(4)
+	if trackH <= 0 {
+		return
+	}
+	thumbH := int32(int64(trackH) * int64(page) / int64(total))
+	minThumb := t.Scale(22)
+	if thumbH < minThumb {
+		thumbH = minThumb
+	}
+	if thumbH > trackH {
+		thumbH = trackH
+	}
+	maxScroll := total - page
+	thumbY := listRect.Top + t.Scale(2)
+	if maxScroll > 0 {
+		thumbY += int32(int64(trackH-thumbH) * int64(a.scrollTop) / int64(maxScroll))
+	}
+	barW := t.Scale(4)
+	rc := win32.RECT{
+		Left:   listRect.Right - barW - t.Scale(1),
+		Top:    thumbY,
+		Right:  listRect.Right - t.Scale(1),
+		Bottom: thumbY + thumbH,
+	}
+	win32.FillRect(hdc, &rc, t.BrScrollThumb)
 }
 
 func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.RECT) {
@@ -117,6 +165,10 @@ func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.
 
 	bgBrush := t.BrBgMain
 	bgR, bgG, bgB := t.RowBgR, t.RowBgG, t.RowBgB
+	if idx%2 == 1 {
+		bgBrush = t.BrRowAlt
+		bgR, bgG, bgB = t.RowAltR, t.RowAltG, t.RowAltB
+	}
 	textColor := t.TextPrimary
 	if selected {
 		bgBrush = t.BrRowSel
@@ -128,87 +180,58 @@ func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.
 	}
 	win32.FillRect(hdc, &rc, bgBrush)
 
-	// Selected left accent bar
+	// Slim 2px left accent bar for selected row (or subtle pin indicator)
 	if selected {
 		accentRc := win32.RECT{
 			Left:   rc.Left,
-			Top:    rc.Top + t.Scale(2),
-			Right:  rc.Left + t.Scale(3),
-			Bottom: rc.Bottom - t.Scale(2),
+			Top:    rc.Top,
+			Right:  rc.Left + t.Scale(2),
+			Bottom: rc.Bottom,
 		}
 		win32.FillRect(hdc, &accentRc, t.BrAccent)
 	}
 
-	// Subtle row separator
-	sepPen := win32.SelectObject(hdc, t.PenBorder)
-	win32.DrawLine(hdc, rc.Left+t.Scale(8), rc.Bottom-1, rc.Right-t.Scale(8), rc.Bottom-1)
-	win32.SelectObject(hdc, sepPen)
-
 	win32.SetBkMode(hdc, win32.TRANSPARENT)
 
-	// Left shortcut index gutter (1..9, 0 for Ctrl+1..0)
-	gutterW := t.Scale(28)
+	// Ultra-subtle corner index (1..9, 0) in top-left corner, minimal horizontal footprint.
+	gutterW := t.Scale(15)
 	if idx < 10 {
 		numLabel := fmt.Sprintf("%d", (idx+1)%10)
-		win32.SelectObject(hdc, t.FontSmall)
-		if selected {
-			win32.SetTextColor(hdc, t.TextSel)
-		} else {
-			win32.SetTextColor(hdc, t.TextMuted)
-		}
+		win32.SelectObject(hdc, t.FontTiny)
+		win32.SetTextColor(hdc, t.TextIndex)
 		gRc := win32.RECT{
-			Left:   rc.Left + t.Scale(4),
-			Top:    rc.Top + t.Scale(6),
+			Left:   rc.Left + t.Scale(3),
+			Top:    rc.Top + t.Scale(2),
 			Right:  rc.Left + gutterW,
-			Bottom: rc.Bottom - t.Scale(6),
+			Bottom: rc.Top + t.Scale(15),
 		}
-		win32.DrawText(hdc, numLabel, &gRc, win32.DT_CENTER|win32.DT_VCENTER|win32.DT_SINGLELINE)
+		win32.DrawText(hdc, numLabel, &gRc, win32.DT_LEFT|win32.DT_SINGLELINE)
 	}
 
-	contentLeft := rc.Left + gutterW + t.Scale(4)
-	contentRight := rc.Right - t.Scale(10)
+	contentLeft := rc.Left + gutterW + t.Scale(2)
+	contentRight := rc.Right - t.Scale(6)
 
-	// Right-side metadata & badge strip (drawn from right to left to reserve exact width)
+	// Only draw minimal right-side pills when truly meaningful (Pinned, #Tag, HTML/RTF, Full-text hit)
 	badgeRight := contentRight
-	badgeY := rc.Top + t.Scale(6)
-	badgeH := t.Scale(18)
+	badgeY := rc.Top + t.Scale(4)
+	badgeH := t.Scale(15)
 
-	// Relative time text
-	timeLabel := formatRelativeTime(clip.UpdatedAt)
-	win32.SelectObject(hdc, t.FontSmall)
-	tSz := win32.GetTextExtent(hdc, timeLabel)
-	win32.SetTextColor(hdc, t.TextMuted)
-	timeRc := win32.RECT{
-		Left:   badgeRight - tSz.CX,
-		Top:    badgeY,
-		Right:  badgeRight,
-		Bottom: badgeY + badgeH,
-	}
-	win32.DrawText(hdc, timeLabel, &timeRc, win32.DT_RIGHT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
-	badgeRight = timeRc.Left - t.Scale(6)
-
-	// Format & state pills
 	if clip.Pinned {
-		badgeRight = drawPill(hdc, t, "PIN", badgeRight, badgeY, badgeH, t.BrPinBadge, t.TextPrimary)
+		badgeRight = drawPill(hdc, t, "置顶", badgeRight, badgeY, badgeH, t.BrPinBadge, t.TextPrimary)
 	}
 	if clip.QuickPasteTag != "" {
-		tagText := "#" + truncateRunes(clip.QuickPasteTag, 14)
+		tagText := "#" + truncateRunes(clip.QuickPasteTag, 12)
 		badgeRight = drawPill(hdc, t, tagText, badgeRight, badgeY, badgeH, t.BrTagBadge, t.TextPrimary)
 	}
 	if clip.Kind == model.KindText {
 		if clip.HasFormat(model.FormatHTML) {
 			badgeRight = drawPill(hdc, t, "HTML", badgeRight, badgeY, badgeH, t.BrBadge, t.TextMuted)
-		}
-		if clip.HasFormat(model.FormatRTF) {
+		} else if clip.HasFormat(model.FormatRTF) {
 			badgeRight = drawPill(hdc, t, "RTF", badgeRight, badgeY, badgeH, t.BrBadge, t.TextMuted)
 		}
-	} else if clip.Kind == model.KindFiles {
-		badgeRight = drawPill(hdc, t, "FILE", badgeRight, badgeY, badgeH, t.BrBadge, t.TextMuted)
-	} else if clip.Kind == model.KindImage {
-		badgeRight = drawPill(hdc, t, "IMG", badgeRight, badgeY, badgeH, t.BrBadge, t.TextMuted)
 	}
 	if item.MatchedInFullText {
-		badgeRight = drawPill(hdc, t, "全文命中", badgeRight, badgeY, badgeH, t.BrHighlight, t.TextHi)
+		badgeRight = drawPill(hdc, t, "全文", badgeRight, badgeY, badgeH, t.BrHighlight, t.TextHi)
 	}
 
 	if clip.Kind == model.KindImage {
@@ -216,12 +239,14 @@ func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.
 		return
 	}
 
-	// Text or Files row
-	textRight := badgeRight - t.Scale(6)
-	if textRight < contentLeft+t.Scale(120) {
+	textRight := badgeRight
+	if badgeRight < contentRight {
+		textRight -= t.Scale(4)
+	}
+	if textRight < contentLeft+t.Scale(90) {
 		textRight = contentRight
 	}
-	a.paintHighlightedLines(hdc, clip.Description, item.MatchSpans, contentLeft, textRight, contentRight, rc.Top+t.Scale(6), rc.Bottom-t.Scale(6), textColor)
+	a.paintHighlightedLines(hdc, clip.Description, item.MatchSpans, contentLeft, textRight, contentRight, rc.Top+t.Scale(3), rc.Bottom-t.Scale(2), textColor)
 }
 
 func (a *App) paintImageRowContent(
@@ -233,12 +258,12 @@ func (a *App) paintImageRowContent(
 	textColor uint32,
 ) {
 	t := a.theme
-	padY := t.Scale(5)
+	padY := t.Scale(3)
 	maxThumbH := (bottom - top) - padY*2
-	if maxThumbH < 16 {
-		maxThumbH = 16
+	if maxThumbH < 14 {
+		maxThumbH = 14
 	}
-	maxThumbW := t.Scale(112)
+	maxThumbW := t.Scale(88)
 
 	img := a.thumbs.getOrLoad(a.store, clip)
 	textX := left
@@ -252,37 +277,38 @@ func (a *App) paintImageRowContent(
 			win32.StretchBGRA32BottomUp(hdc, drawX, drawY, int32(tw), int32(th), int32(b.Dx()), int32(b.Dy()), bgra)
 			frameRc := win32.RECT{Left: drawX, Top: drawY, Right: drawX + int32(tw), Bottom: drawY + int32(th)}
 			win32.FrameRect(hdc, &frameRc, t.BrBorder)
-			textX = drawX + int32(tw) + t.Scale(10)
+			textX = drawX + int32(tw) + t.Scale(8)
 		}
 	}
 
-	// Line 1: Image dimensions & size (with search highlight if matched)
-	line1Top := top + t.Scale(7)
-	line1Right := firstLineRight - t.Scale(6)
-	if line1Right < textX+t.Scale(80) {
+	line1Top := top + t.Scale(3)
+	line1Right := firstLineRight
+	if firstLineRight < right {
+		line1Right -= t.Scale(4)
+	}
+	if line1Right < textX+t.Scale(60) {
 		line1Right = right
 	}
 	a.paintSingleLineHighlighted(hdc, clip.Description, 0, spans, textX, line1Top, line1Right, textColor)
 
-	// Line 2: Source app + note/tag + preview hint
 	var metaParts []string
 	if clip.SourceApp != "" {
 		metaParts = append(metaParts, clip.SourceApp)
 	}
 	if clip.QuickPasteTag != "" {
-		metaParts = append(metaParts, "备注: "+clip.QuickPasteTag)
-	} else {
-		metaParts = append(metaParts, "F3 预览 · Ctrl+S 另存 PNG")
+		metaParts = append(metaParts, clip.QuickPasteTag)
 	}
-	win32.SelectObject(hdc, t.FontSmall)
-	win32.SetTextColor(hdc, t.TextMuted)
-	metaRc := win32.RECT{
-		Left:   textX,
-		Top:    top + t.Scale(28),
-		Right:  right,
-		Bottom: bottom - t.Scale(4),
+	if len(metaParts) > 0 {
+		win32.SelectObject(hdc, t.FontSmall)
+		win32.SetTextColor(hdc, t.TextMuted)
+		metaRc := win32.RECT{
+			Left:   textX,
+			Top:    top + t.Scale(19),
+			Right:  right,
+			Bottom: bottom - t.Scale(2),
+		}
+		win32.DrawText(hdc, strings.Join(metaParts, " · "), &metaRc, win32.DT_LEFT|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 	}
-	win32.DrawText(hdc, strings.Join(metaParts, " · "), &metaRc, win32.DT_LEFT|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 }
 
 func (a *App) paintHighlightedLines(
@@ -297,9 +323,8 @@ func (a *App) paintHighlightedLines(
 	if maxLines < 1 {
 		maxLines = 2
 	}
-	lineH := t.Scale(20)
+	lineH := t.Scale(16)
 
-	// Split desc into lines while tracking exact byte offsets in desc so spans align precisely.
 	lineStart := 0
 	lineIdx := 0
 	for lineIdx < maxLines && lineStart <= len(desc) {
@@ -314,12 +339,11 @@ func (a *App) paintHighlightedLines(
 			nextStart = lineEnd + 1
 		}
 		line := strings.TrimRight(desc[lineStart:lineEnd], "\r")
-		// Replace tabs with spaces for clean single-line GDI measurement.
 		if strings.ContainsRune(line, '\t') {
 			line = strings.ReplaceAll(line, "\t", "  ")
 		}
 		y := top + int32(lineIdx)*lineH
-		if y+lineH > bottom+t.Scale(4) {
+		if y+t.Scale(12) > bottom {
 			break
 		}
 		lineRight := fullRight
@@ -346,7 +370,6 @@ func (a *App) paintSingleLineHighlighted(
 	t := a.theme
 	win32.SelectObject(hdc, t.FontUI)
 
-	// Fast path when no highlight spans overlap this line.
 	lineEndOff := lineByteOffset + len(line)
 	var relSpans [][2]int
 	for _, sp := range spans {
@@ -368,15 +391,14 @@ func (a *App) paintSingleLineHighlighted(
 
 	if len(relSpans) == 0 {
 		win32.SetTextColor(hdc, textColor)
-		rc := win32.RECT{Left: x, Top: y, Right: maxRight, Bottom: y + t.Scale(20)}
+		rc := win32.RECT{Left: x, Top: y, Right: maxRight, Bottom: y + t.Scale(16)}
 		win32.DrawText(hdc, line, &rc, win32.DT_LEFT|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 		return
 	}
 
-	// Render alternating normal and highlighted segments, stopping cleanly at maxRight.
 	curX := x
 	pos := 0
-	lineH := t.Scale(19)
+	lineH := t.Scale(15)
 	drawSeg := func(seg string, hi bool) {
 		if seg == "" || curX >= maxRight {
 			return
@@ -389,7 +411,7 @@ func (a *App) paintSingleLineHighlighted(
 		}
 		sz := win32.GetTextExtent(hdc, fitted)
 		if hi {
-			hiRc := win32.RECT{Left: curX, Top: y + t.Scale(1), Right: curX + sz.CX, Bottom: y + lineH}
+			hiRc := win32.RECT{Left: curX, Top: y, Right: curX + sz.CX, Bottom: y + lineH}
 			win32.FillRect(hdc, &hiRc, t.BrHighlight)
 			win32.SetTextColor(hdc, t.TextHi)
 		} else {
@@ -436,9 +458,9 @@ func fitTextToWidth(hdc uintptr, s string, maxW int32) string {
 }
 
 func drawPill(hdc uintptr, t *Theme, text string, right, y, h int32, bgBrush uintptr, fgColor uint32) int32 {
-	win32.SelectObject(hdc, t.FontSmall)
+	win32.SelectObject(hdc, t.FontTiny)
 	sz := win32.GetTextExtent(hdc, text)
-	padX := t.Scale(5)
+	padX := t.Scale(4)
 	w := sz.CX + padX*2
 	rc := win32.RECT{
 		Left:   right - w,
@@ -449,25 +471,7 @@ func drawPill(hdc uintptr, t *Theme, text string, right, y, h int32, bgBrush uin
 	win32.FillRect(hdc, &rc, bgBrush)
 	win32.SetTextColor(hdc, fgColor)
 	win32.DrawText(hdc, text, &rc, win32.DT_CENTER|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
-	return rc.Left - t.Scale(4)
-}
-
-func formatRelativeTime(unixMilli int64) string {
-	if unixMilli <= 0 {
-		return ""
-	}
-	ts := time.UnixMilli(unixMilli)
-	diff := time.Since(ts)
-	switch {
-	case diff < time.Minute:
-		return "刚刚"
-	case diff < time.Hour:
-		return fmt.Sprintf("%d分钟前", int(diff.Minutes()))
-	case diff < 24*time.Hour:
-		return fmt.Sprintf("%d小时前", int(diff.Hours()))
-	default:
-		return ts.Format("01-02 15:04")
-	}
+	return rc.Left - t.Scale(3)
 }
 
 func truncateRunes(s string, maxRunes int) string {

@@ -73,6 +73,7 @@ const (
 	WM_SETCURSOR       = 0x0020
 	WM_GETMINMAXINFO   = 0x0024
 	WM_SETFONT         = 0x0030
+	WM_NCCALCSIZE      = 0x0083
 	WM_NCHITTEST       = 0x0084
 	WM_KEYDOWN         = 0x0100
 	WM_KEYUP           = 0x0101
@@ -247,6 +248,18 @@ const (
 	OFN_PATHMUSTEXIST   = 0x00000800
 	OFN_FILEMUSTEXIST   = 0x00001000
 	OFN_NOCHANGEDIR     = 0x00000008
+
+	// WM_NCHITTEST hit results
+	HTCLIENT      = 1
+	HTCAPTION     = 2
+	HTLEFT        = 10
+	HTRIGHT       = 11
+	HTTOP         = 12
+	HTTOPLEFT     = 13
+	HTTOPRIGHT    = 14
+	HTBOTTOM      = 15
+	HTBOTTOMLEFT  = 16
+	HTBOTTOMRIGHT = 17
 
 	// SystemMetrics
 	SM_CXSCREEN = 0
@@ -438,6 +451,13 @@ type MINMAXINFO struct {
 	PtMaxPosition  POINT
 	PtMinTrackSize POINT
 	PtMaxTrackSize POINT
+}
+
+type MARGINS struct {
+	CxLeftWidth    int32
+	CxRightWidth   int32
+	CyTopHeight    int32
+	CyBottomHeight int32
 }
 
 // Compile-time check for KeyInput ABI size on amd64.
