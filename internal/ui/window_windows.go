@@ -1,0 +1,1295 @@
+//go:build windows
+
+package ui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"cp-self/internal/clipboard"
+	"cp-self/internal/config"
+	"cp-self/internal/focus"
+	"cp-self/internal/hotkey"
+	"cp-self/internal/model"
+	"cp-self/internal/paste"
+	"cp-self/internal/search"
+	"cp-self/internal/store"
+	"cp-self/internal/win32"
+)
+
+const (
+	mainClassName = "CpSelfMainWnd"
+
+	ctrlIDSearchEdit = 1001
+
+	timerSearchDebounce = 2001
+	timerCompactCheck   = 2002
+
+	// Context menu command IDs
+	ctxPaste        = 3001
+	ctxPastePlain   = 3002
+	ctxPreview      = 3003
+	ctxTogglePin    = 3004
+	ctxEdit         = 3005
+	ctxSavePNG      = 3006
+	ctxCopyPlain    = 3007
+	ctxDelete       = 3008
+	ctxClearFilters = 3009
+)
+
+type toolbarBtn struct {
+	id    string
+	label string
+	rect  win32.RECT
+}
+
+// App coordinates the Win32 main popup window, search box, virtual list, tray icon,
+// clipboard listener, focus tracker, hotkeys, and sub-dialogs.
+type App struct {
+	dataDir    string
+	configPath string
+	cfg        *config.Config
+	store      *store.Store
+	instance   *win32.SingleInstance
+
+	hInst      uintptr
+	hwnd       uintptr
+	searchEdit uintptr
+	origEditWP uintptr
+
+	theme     *Theme
+	tray      *TrayIcon
+	hotkeys   *hotkey.Manager
+	listener  *clipboard.Listener
+	tracker   *focus.Tracker
+	thumbs    *thumbCache
+
+	// Search & list state
+	searchMode    config.SearchMode
+	caseSensitive bool
+	kindFilter    model.ClipKind
+	searchQuery   string
+	results       []search.MatchResult
+	totalClips    int
+	compileErr    error
+	selectedIdx   int
+	hoverIdx      int
+	scrollTop     int
+	searchCancel  context.CancelFunc
+
+	// Layout regions
+	toolbarBtns []toolbarBtn
+	listRect    win32.RECT
+	statusRect  win32.RECT
+	hoverBtnID  string
+
+	// Modal / sub-window state
+	inModal     bool
+	previewHwnd uintptr
+	editorHwnd  uintptr
+	settingsHwnd uintptr
+}
+
+var activeApp *App
+
+// Run initializes and runs the Win32 GUI message loop until exit.
+// Caller must have called runtime.LockOSThread() beforehand.
+func Run(dataDir, configPath string, cfg *config.Config, st *store.Store, inst *win32.SingleInstance) error {
+	win32.EnablePerMonitorDPI()
+
+	app := &App{
+		dataDir:       dataDir,
+		configPath:    configPath,
+		cfg:           cfg,
+		store:         st,
+		instance:      inst,
+		hInst:         win32.GetModuleHandle(),
+		tracker:       focus.NewTracker(),
+		thumbs:        newThumbCache(),
+		searchMode:    cfg.Search.DefaultMode,
+		caseSensitive: cfg.Search.CaseSensitive,
+		hoverIdx:      -1,
+	}
+	activeApp = app
+
+	if err := app.createMainWindow(); err != nil {
+		return err
+	}
+
+	app.hotkeys = hotkey.NewManager(app.hwnd)
+	app.listener = clipboard.NewListener(app.hwnd, app.cfg, app.store, func(_ *model.Clip, _ bool) {
+		app.refreshResults(false)
+	})
+	app.listener.Start()
+
+	app.tray = NewTrayIcon(app.hwnd)
+	app.tray.Add(app.trayTooltip())
+
+	// Register configured global hotkeys; warn clearly via tray balloon on conflict.
+	if err := app.hotkeys.ApplyAll(
+		app.cfg.Hotkeys.ToggleWindow,
+		app.cfg.Hotkeys.ToggleImages,
+		app.cfg.Hotkeys.PastePlainLast,
+	); err != nil {
+		app.tray.ShowBalloon("cp-self 热键冲突提示", err.Error()+"，请右键托盘图标打开「热键与设置」修改。", true)
+	}
+
+	// Periodic background compaction timer (every 5 minutes).
+	win32.SetTimer(app.hwnd, timerCompactCheck, 5*60*1000)
+
+	app.refreshResults(true)
+
+	var msg win32.MSG
+	for {
+		ret := win32.GetMessage(&msg, 0, 0, 0)
+		if ret <= 0 {
+			break
+		}
+		win32.TranslateMessage(&msg)
+		win32.DispatchMessage(&msg)
+	}
+
+	app.cleanup()
+	return nil
+}
+
+func (a *App) createMainWindow() error {
+	clsPtr, err := syscall.UTF16PtrFromString(mainClassName)
+	if err != nil {
+		return err
+	}
+	wc := win32.WNDCLASSEXW{
+		CbSize:        uint32(unsafe.Sizeof(win32.WNDCLASSEXW{})),
+		Style:         win32.CS_HREDRAW | win32.CS_VREDRAW | win32.CS_DBLCLKS,
+		LpfnWndProc:   syscall.NewCallback(mainWndProc),
+		HInstance:     a.hInst,
+		HIcon:         win32.LoadIcon(win32.IDI_APPLICATION),
+		HCursor:       win32.LoadCursor(win32.IDC_ARROW),
+		LpszClassName: clsPtr,
+	}
+	if _, err := win32.RegisterClassEx(&wc); err != nil {
+		return fmt.Errorf("register main window class: %w", err)
+	}
+
+	exStyle := uint32(win32.WS_EX_TOOLWINDOW)
+	if a.cfg.UI.AlwaysOnTop {
+		exStyle |= win32.WS_EX_TOPMOST
+	}
+	style := uint32(win32.WS_OVERLAPPED | win32.WS_CAPTION | win32.WS_SYSMENU | win32.WS_THICKFRAME | win32.WS_CLIPCHILDREN | win32.WS_VSCROLL)
+
+	w := int32(a.cfg.UI.Geometry.Width)
+	h := int32(a.cfg.UI.Geometry.Height)
+	hwnd, err := win32.CreateWindowEx(
+		exStyle,
+		mainClassName,
+		"cp-self",
+		style,
+		100, 100, w, h,
+		0, 0, a.hInst, 0,
+	)
+	if err != nil {
+		return fmt.Errorf("create main window: %w", err)
+	}
+	a.hwnd = hwnd
+	dpi := win32.GetDpiForWindow(hwnd)
+	a.theme = NewTheme(a.cfg.UI.Theme, dpi)
+	win32.SetWindowDarkTitleBar(hwnd, a.theme.Mode == config.ThemeDark)
+
+	// Create search Edit control
+	edit, err := win32.CreateWindowEx(
+		win32.WS_EX_CLIENTEDGE,
+		"EDIT",
+		"",
+		win32.WS_CHILD|win32.WS_VISIBLE|win32.ES_LEFT|win32.ES_AUTOHSCROLL,
+		0, 0, 100, 28,
+		hwnd, ctrlIDSearchEdit, a.hInst, 0,
+	)
+	if err != nil {
+		return fmt.Errorf("create search edit: %w", err)
+	}
+	a.searchEdit = edit
+	win32.SendMessage(edit, win32.WM_SETFONT, a.theme.FontUI, 1)
+	a.setSearchCueBanner()
+
+	// Subclass search Edit to handle list navigation & shortcut keys seamlessly.
+	a.origEditWP = win32.SetWindowLongPtr(edit, win32.GWLP_WNDPROC, syscall.NewCallback(searchEditWndProc))
+
+	a.layout()
+	return nil
+}
+
+func (a *App) setSearchCueBanner() {
+	if a.searchEdit == 0 {
+		return
+	}
+	hint := "搜索剪切板历史 (/f 全文 · /q 标签 · /r 正则 · /img 图片)"
+	ptr, err := syscall.UTF16PtrFromString(hint)
+	if err == nil {
+		win32.SendMessage(a.searchEdit, win32.EM_SETCUEBANNER, 1, uintptr(unsafe.Pointer(ptr)))
+	}
+}
+
+func (a *App) cleanup() {
+	if a.searchCancel != nil {
+		a.searchCancel()
+	}
+	a.closePreview()
+	if a.listener != nil {
+		a.listener.Stop()
+	}
+	if a.hotkeys != nil {
+		a.hotkeys.UnregisterAll()
+	}
+	if a.tray != nil {
+		a.tray.Remove()
+	}
+	if a.theme != nil {
+		a.theme.Destroy()
+	}
+}
+
+func (a *App) trayTooltip() string {
+	hk := a.cfg.Hotkeys.ToggleWindow
+	if hk == "" {
+		hk = "未设置热键"
+	}
+	if a.listener != nil && a.listener.IsPaused() {
+		return fmt.Sprintf("cp-self (已暂停监听 · %s)", hk)
+	}
+	return fmt.Sprintf("cp-self (%s)", hk)
+}
+
+func (a *App) rowHeight() int32 {
+	t := a.theme
+	lines := a.cfg.UI.LinesPerRow
+	if lines < 2 {
+		return t.Scale(46)
+	}
+	return t.Scale(int32(18 + lines*20))
+}
+
+func (a *App) layout() {
+	if a.hwnd == 0 || a.theme == nil {
+		return
+	}
+	t := a.theme
+	cr := win32.GetClientRect(a.hwnd)
+	w := cr.Right - cr.Left
+	h := cr.Bottom - cr.Top
+	if w <= 0 || h <= 0 {
+		return
+	}
+
+	pad := t.Scale(8)
+	barH := t.Scale(30)
+	searchH := t.Scale(30)
+	statusH := t.Scale(24)
+
+	// Build top toolbar pill buttons
+	a.toolbarBtns = a.toolbarBtns[:0]
+	x := pad
+	y := pad
+	addLeft := func(id, label string, bw int32) {
+		a.toolbarBtns = append(a.toolbarBtns, toolbarBtn{
+			id:    id,
+			label: label,
+			rect:  win32.RECT{Left: x, Top: y, Right: x + bw, Bottom: y + barH - t.Scale(4)},
+		})
+		x += bw + t.Scale(4)
+	}
+	addLeft("kind_all", "全部", t.Scale(44))
+	addLeft("kind_txt", "文本", t.Scale(44))
+	addLeft("kind_img", "图片", t.Scale(44))
+	addLeft("kind_file", "文件", t.Scale(44))
+
+	// Right-aligned toolbar controls
+	rx := w - pad
+	addRight := func(id, label string, bw int32) {
+		a.toolbarBtns = append(a.toolbarBtns, toolbarBtn{
+			id:    id,
+			label: label,
+			rect:  win32.RECT{Left: rx - bw, Top: y, Right: rx, Bottom: y + barH - t.Scale(4)},
+		})
+		rx -= bw + t.Scale(4)
+	}
+	addRight("settings", "设置", t.Scale(44))
+	addRight("case", "Aa", t.Scale(34))
+	addRight("mode", a.modeButtonLabel(), t.Scale(68))
+
+	// Search Edit box
+	searchTop := y + barH + t.Scale(2)
+	if a.searchEdit != 0 {
+		win32.MoveWindow(a.searchEdit, pad, searchTop, w-pad*2, searchH, true)
+	}
+
+	// List area & Status bar
+	listTop := searchTop + searchH + t.Scale(6)
+	statusTop := h - statusH
+	if statusTop < listTop+t.Scale(40) {
+		statusTop = listTop + t.Scale(40)
+	}
+	a.listRect = win32.RECT{Left: 0, Top: listTop, Right: w, Bottom: statusTop}
+	a.statusRect = win32.RECT{Left: 0, Top: statusTop, Right: w, Bottom: h}
+
+	a.updateScrollbar()
+}
+
+func (a *App) modeButtonLabel() string {
+	switch a.searchMode {
+	case config.SearchModeRegex:
+		return ".* 正则"
+	case config.SearchModeContains:
+		return "Ab 包含"
+	default:
+		return "* 通配"
+	}
+}
+
+func (a *App) showPopup(forceKind model.ClipKind) {
+	// Capture active external window BEFORE bringing cp-self to foreground.
+	a.tracker.Capture()
+
+	if forceKind != 0 {
+		a.kindFilter = forceKind
+	}
+
+	a.positionPopup()
+	a.refreshResults(true)
+
+	insertAfter := win32.HWND_TOP
+	if a.cfg.UI.AlwaysOnTop {
+		insertAfter = win32.HWND_TOPMOST
+	}
+	rc := win32.GetWindowRect(a.hwnd)
+	win32.SetWindowPos(a.hwnd, insertAfter, rc.Left, rc.Top, rc.Right-rc.Left, rc.Bottom-rc.Top, win32.SWP_SHOWWINDOW)
+	win32.ShowWindow(a.hwnd, win32.SW_SHOW)
+	win32.ClearForegroundLockTimeout()
+	win32.SetForegroundWindow(a.hwnd)
+	if a.searchEdit != 0 {
+		win32.SetFocus(a.searchEdit)
+		win32.SendMessage(a.searchEdit, win32.EM_SETSEL, 0, ^uintptr(0))
+	}
+	win32.InvalidateRect(a.hwnd, nil, false)
+}
+
+func (a *App) hidePopup() {
+	a.closePreview()
+	if win32.IsWindowVisible(a.hwnd) {
+		a.saveWindowGeometry()
+		win32.ShowWindow(a.hwnd, win32.SW_HIDE)
+	}
+}
+
+func (a *App) togglePopup(forceKind model.ClipKind) {
+	if win32.IsWindowVisible(a.hwnd) && (forceKind == 0 || a.kindFilter == forceKind) {
+		a.hidePopup()
+		return
+	}
+	a.showPopup(forceKind)
+}
+
+func (a *App) positionPopup() {
+	rc := win32.GetWindowRect(a.hwnd)
+	w := rc.Right - rc.Left
+	h := rc.Bottom - rc.Top
+	if w < 360 {
+		w = int32(a.cfg.UI.Geometry.Width)
+	}
+	if h < 300 {
+		h = int32(a.cfg.UI.Geometry.Height)
+	}
+
+	pt := win32.GetCursorPos()
+	work := win32.GetMonitorWorkArea(pt)
+
+	var x, y int32
+	switch a.cfg.UI.Geometry.PositionMode {
+	case config.PositionCenter:
+		x = work.Left + (work.Right-work.Left-w)/2
+		y = work.Top + (work.Bottom-work.Top-h)/2
+	case config.PositionLast:
+		x = int32(a.cfg.UI.Geometry.X)
+		y = int32(a.cfg.UI.Geometry.Y)
+		if x == 0 && y == 0 {
+			x = work.Left + (work.Right-work.Left-w)/2
+			y = work.Top + (work.Bottom-work.Top-h)/2
+		}
+	default: // cursor
+		x = pt.X - w/2
+		y = pt.Y + 14
+	}
+
+	// Clamp cleanly within monitor work area.
+	if x+w > work.Right {
+		x = work.Right - w
+	}
+	if x < work.Left {
+		x = work.Left
+	}
+	if y+h > work.Bottom {
+		y = work.Bottom - h
+	}
+	if y < work.Top {
+		y = work.Top
+	}
+
+	win32.SetWindowPos(a.hwnd, 0, x, y, w, h, win32.SWP_NOZORDER|win32.SWP_NOACTIVATE)
+}
+
+func (a *App) saveWindowGeometry() {
+	rc := win32.GetWindowRect(a.hwnd)
+	w := int(rc.Right - rc.Left)
+	h := int(rc.Bottom - rc.Top)
+	if w >= 360 && h >= 300 {
+		a.cfg.UI.Geometry.X = int(rc.Left)
+		a.cfg.UI.Geometry.Y = int(rc.Top)
+		a.cfg.UI.Geometry.Width = w
+		a.cfg.UI.Geometry.Height = h
+		_ = config.Save(a.configPath, a.cfg)
+	}
+}
+
+func (a *App) refreshResults(resetSelection bool) {
+	if a.searchCancel != nil {
+		a.searchCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.searchCancel = cancel
+
+	clips := a.store.List()
+	opts := search.Options{
+		Mode:          a.searchMode,
+		CaseSensitive: a.caseSensitive,
+		FullText:      a.cfg.Search.SearchFullText,
+		KindFilter:    a.kindFilter,
+	}
+	res := search.Execute(ctx, clips, a.searchQuery, opts, a.store.ReadFullText)
+
+	a.results = res.Items
+	a.totalClips = res.TotalClips
+	a.compileErr = res.CompileErr
+
+	if resetSelection || a.selectedIdx >= len(a.results) {
+		if len(a.results) > 0 {
+			a.selectedIdx = 0
+		} else {
+			a.selectedIdx = -1
+		}
+		a.scrollTop = 0
+	} else if a.selectedIdx < 0 && len(a.results) > 0 {
+		a.selectedIdx = 0
+	}
+
+	a.ensureSelectedVisible()
+	a.updateScrollbar()
+	if a.hwnd != 0 {
+		win32.InvalidateRect(a.hwnd, nil, false)
+	}
+}
+
+func (a *App) visibleRowCount() int {
+	rowH := a.rowHeight()
+	if rowH <= 0 {
+		return 1
+	}
+	n := int((a.listRect.Bottom - a.listRect.Top) / rowH)
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+func (a *App) updateScrollbar() {
+	if a.hwnd == 0 {
+		return
+	}
+	page := a.visibleRowCount()
+	maxIdx := len(a.results) - 1
+	if maxIdx < 0 {
+		maxIdx = 0
+	}
+	maxScroll := len(a.results) - page
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if a.scrollTop > maxScroll {
+		a.scrollTop = maxScroll
+	}
+	if a.scrollTop < 0 {
+		a.scrollTop = 0
+	}
+	si := win32.SCROLLINFO{
+		CbSize: uint32(unsafe.Sizeof(win32.SCROLLINFO{})),
+		FMask:  win32.SIF_RANGE | win32.SIF_PAGE | win32.SIF_POS,
+		NMin:   0,
+		NMax:   int32(maxIdx),
+		NPage:  uint32(page),
+		NPos:   int32(a.scrollTop),
+	}
+	win32.SetScrollInfo(a.hwnd, win32.SB_VERT, &si, true)
+}
+
+func (a *App) ensureSelectedVisible() {
+	if a.selectedIdx < 0 {
+		return
+	}
+	page := a.visibleRowCount()
+	if a.selectedIdx < a.scrollTop {
+		a.scrollTop = a.selectedIdx
+	} else if a.selectedIdx >= a.scrollTop+page {
+		a.scrollTop = a.selectedIdx - page + 1
+	}
+	if a.scrollTop < 0 {
+		a.scrollTop = 0
+	}
+}
+
+func (a *App) moveSelection(delta int) {
+	if len(a.results) == 0 {
+		return
+	}
+	if a.selectedIdx < 0 {
+		a.selectedIdx = 0
+	} else {
+		a.selectedIdx += delta
+	}
+	if a.selectedIdx < 0 {
+		a.selectedIdx = 0
+	}
+	if a.selectedIdx >= len(a.results) {
+		a.selectedIdx = len(a.results) - 1
+	}
+	a.ensureSelectedVisible()
+	a.updateScrollbar()
+	win32.InvalidateRect(a.hwnd, nil, false)
+}
+
+func (a *App) selectedClip() (*model.Clip, bool) {
+	if a.selectedIdx < 0 || a.selectedIdx >= len(a.results) {
+		return nil, false
+	}
+	c := a.results[a.selectedIdx].Clip
+	return &c, true
+}
+
+func (a *App) pasteClip(clip *model.Clip, plainTextOnly bool) {
+	if clip == nil {
+		return
+	}
+	a.hidePopup()
+
+	if err := clipboard.Restore(a.hwnd, a.store, clip, plainTextOnly); err != nil {
+		a.tray.ShowBalloon("cp-self 粘贴失败", err.Error(), true)
+		return
+	}
+	_ = a.store.MarkPasted(clip.ID, a.cfg.Paste.UpdateTimestampOnPaste)
+
+	target := a.tracker.Target()
+	if target.TopHWND != 0 {
+		a.tracker.Restore(a.cfg.Paste.RestoreFocusTimeoutMS)
+		time.Sleep(25 * time.Millisecond)
+		keys := a.cfg.PasteKeysForProcess(target.ProcessName)
+		_ = paste.SendKeyCombo(keys)
+	}
+}
+
+func (a *App) pasteIndex(idx int, plainTextOnly bool) {
+	if idx < 0 || idx >= len(a.results) {
+		return
+	}
+	c := a.results[idx].Clip
+	a.pasteClip(&c, plainTextOnly)
+}
+
+func (a *App) pasteLatestPlainGlobal() {
+	a.tracker.Capture()
+	clips := a.store.List()
+	if len(clips) == 0 {
+		return
+	}
+	a.pasteClip(&clips[0], true)
+}
+
+func (a *App) cycleSearchMode() {
+	switch a.searchMode {
+	case config.SearchModeWildcard:
+		a.searchMode = config.SearchModeContains
+	case config.SearchModeContains:
+		a.searchMode = config.SearchModeRegex
+	default:
+		a.searchMode = config.SearchModeWildcard
+	}
+	a.layout()
+	a.refreshResults(true)
+}
+
+func (a *App) toggleTheme() {
+	if a.cfg.UI.Theme == config.ThemeDark {
+		a.cfg.UI.Theme = config.ThemeLight
+	} else {
+		a.cfg.UI.Theme = config.ThemeDark
+	}
+	a.applyTheme(a.cfg.UI.Theme)
+	_ = config.Save(a.configPath, a.cfg)
+}
+
+func (a *App) applyTheme(mode config.ThemeMode) {
+	dpi := win32.GetDpiForWindow(a.hwnd)
+	old := a.theme
+	a.theme = NewTheme(mode, dpi)
+	if old != nil {
+		old.Destroy()
+	}
+	win32.SetWindowDarkTitleBar(a.hwnd, a.theme.Mode == config.ThemeDark)
+	if a.searchEdit != 0 {
+		win32.SendMessage(a.searchEdit, win32.WM_SETFONT, a.theme.FontUI, 1)
+	}
+	a.layout()
+	win32.InvalidateRect(a.hwnd, nil, true)
+}
+
+func (a *App) toggleSelectedPin() {
+	clip, ok := a.selectedClip()
+	if !ok {
+		return
+	}
+	_ = a.store.SetPinned(clip.ID, !clip.Pinned)
+	a.refreshResults(false)
+}
+
+func (a *App) deleteSelected() {
+	clip, ok := a.selectedClip()
+	if !ok {
+		return
+	}
+	_ = a.store.Delete(clip.ID)
+	a.refreshResults(false)
+}
+
+func (a *App) saveSelectedImagePNG() {
+	clip, ok := a.selectedClip()
+	if !ok || clip.Kind != model.KindImage {
+		return
+	}
+	pngData, err := a.store.ReadFormatBlob(clip, model.FormatPNG)
+	if err != nil {
+		win32.MessageBox(a.hwnd, "读取图片数据失败: "+err.Error(), "cp-self", win32.MB_OK|win32.MB_ICONERROR)
+		return
+	}
+	defName := fmt.Sprintf("cp-self-%s.png", time.UnixMilli(clip.CreatedAt).Format("20060102-150405"))
+	a.inModal = true
+	dstPath, chosen := win32.ShowSavePNGDialog(a.hwnd, defName)
+	a.inModal = false
+	if !chosen || strings.TrimSpace(dstPath) == "" {
+		return
+	}
+	if !strings.HasSuffix(strings.ToLower(dstPath), ".png") {
+		dstPath += ".png"
+	}
+	if err := os.WriteFile(dstPath, pngData, 0o644); err != nil {
+		win32.MessageBox(a.hwnd, "保存 PNG 失败: "+err.Error(), "cp-self", win32.MB_OK|win32.MB_ICONERROR)
+		return
+	}
+	a.tray.ShowBalloon("cp-self 图片已保存", filepath.Base(dstPath), false)
+}
+
+func (a *App) showListContextMenu(screenX, screenY int32) {
+	clip, ok := a.selectedClip()
+	if !ok {
+		return
+	}
+	hMenu := win32.CreatePopupMenu()
+	defer win32.DestroyMenu(hMenu)
+
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPaste, "粘贴\tEnter")
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPastePlain, "纯文本粘贴\tShift+Enter")
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPreview, "预览大图 / 全文\tF3")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+
+	pinLabel := "置顶条目\tCtrl+P"
+	if clip.Pinned {
+		pinLabel = "取消置顶\tCtrl+P"
+	}
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxTogglePin, pinLabel)
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxEdit, "编辑内容 / 备注标签\tCtrl+E")
+	if clip.Kind == model.KindImage {
+		win32.AppendMenu(hMenu, win32.MF_STRING, ctxSavePNG, "图片另存为 PNG...\tCtrl+S")
+	}
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopyPlain, "仅复制纯文本到剪切板")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxDelete, "删除条目\tCtrl+Del")
+	win32.AppendMenu(hMenu, win32.MF_STRING, ctxClearFilters, "清除筛选条件")
+
+	a.inModal = true
+	cmd := win32.TrackPopupMenu(hMenu, win32.TPM_LEFTALIGN|win32.TPM_RIGHTBUTTON|win32.TPM_RETURNCMD, screenX, screenY, a.hwnd)
+	a.inModal = false
+
+	switch cmd {
+	case ctxPaste:
+		a.pasteClip(clip, false)
+	case ctxPastePlain:
+		a.pasteClip(clip, true)
+	case ctxPreview:
+		a.openPreview(clip)
+	case ctxTogglePin:
+		a.toggleSelectedPin()
+	case ctxEdit:
+		a.openEditorDialog(clip)
+	case ctxSavePNG:
+		a.saveSelectedImagePNG()
+	case ctxCopyPlain:
+		text, err := a.store.ReadFullText(clip)
+		if err == nil {
+			_ = clipboard.WritePlainText(a.hwnd, text)
+		}
+	case ctxDelete:
+		a.deleteSelected()
+	case ctxClearFilters:
+		a.clearSearchAndFilters()
+	}
+}
+
+func (a *App) showTrayMenu() {
+	hMenu := win32.CreatePopupMenu()
+	defer win32.DestroyMenu(hMenu)
+
+	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuOpen, fmt.Sprintf("打开 cp-self (%s)", a.cfg.Hotkeys.ToggleWindow))
+	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuSettings, "热键与设置...")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+	pauseFlags := uint32(win32.MF_STRING)
+	pauseText := "暂停剪切板监听"
+	if a.listener != nil && a.listener.IsPaused() {
+		pauseFlags |= win32.MF_CHECKED
+		pauseText = "恢复剪切板监听"
+	}
+	win32.AppendMenu(hMenu, pauseFlags, trayMenuPause, pauseText)
+	themeText := "切换为浅色主题"
+	if a.theme.Mode == config.ThemeLight {
+		themeText = "切换为深色主题"
+	}
+	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuTheme, themeText)
+	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuDataDir, "打开便携数据目录 (cp-self-data)")
+	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuExit, "退出 cp-self")
+
+	pt := win32.GetCursorPos()
+	win32.SetForegroundWindow(a.hwnd)
+	a.inModal = true
+	cmd := win32.TrackPopupMenu(hMenu, win32.TPM_LEFTALIGN|win32.TPM_RIGHTBUTTON|win32.TPM_RETURNCMD, pt.X, pt.Y, a.hwnd)
+	a.inModal = false
+
+	switch cmd {
+	case trayMenuOpen:
+		a.showPopup(0)
+	case trayMenuSettings:
+		a.openSettingsDialog()
+	case trayMenuPause:
+		if a.listener != nil {
+			a.listener.SetPaused(!a.listener.IsPaused())
+			a.tray.UpdateTooltip(a.trayTooltip())
+		}
+	case trayMenuTheme:
+		a.toggleTheme()
+	case trayMenuDataDir:
+		win32.ShellOpenFolder(a.dataDir)
+	case trayMenuExit:
+		win32.PostQuitMessage(0)
+	}
+}
+
+func (a *App) clearSearchAndFilters() {
+	a.kindFilter = 0
+	a.searchQuery = ""
+	if a.searchEdit != 0 {
+		win32.SetWindowText(a.searchEdit, "")
+	}
+	a.refreshResults(true)
+}
+
+func (a *App) paintMain(hwnd uintptr) {
+	var ps win32.PAINTSTRUCT
+	hdc := win32.BeginPaint(hwnd, &ps)
+	defer win32.EndPaint(hwnd, &ps)
+
+	cr := win32.GetClientRect(hwnd)
+	w := cr.Right - cr.Left
+	h := cr.Bottom - cr.Top
+	if w <= 0 || h <= 0 {
+		return
+	}
+
+	// Double-buffer entire client area to eliminate flicker.
+	memDC := win32.CreateCompatibleDC(hdc)
+	bmp := win32.CreateCompatibleBitmap(hdc, w, h)
+	oldBmp := win32.SelectObject(memDC, bmp)
+	defer func() {
+		win32.SelectObject(memDC, oldBmp)
+		win32.DeleteObject(bmp)
+		win32.DeleteDC(memDC)
+	}()
+
+	t := a.theme
+	win32.FillRect(memDC, &cr, t.BrBgMain)
+
+	// Paint top toolbar buttons
+	a.paintToolbar(memDC)
+
+	// Paint virtual list
+	a.paintList(memDC, a.listRect)
+
+	// Paint bottom status bar
+	a.paintStatusBar(memDC)
+
+	win32.BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, win32.SRCCOPY)
+}
+
+func (a *App) paintToolbar(hdc uintptr) {
+	t := a.theme
+	win32.SetBkMode(hdc, win32.TRANSPARENT)
+	win32.SelectObject(hdc, t.FontSmall)
+
+	for _, btn := range a.toolbarBtns {
+		active := a.isToolbarBtnActive(btn.id)
+		hovered := btn.id == a.hoverBtnID
+		bg := t.BrBgSurface
+		fg := t.TextMuted
+		if active {
+			bg = t.BrAccent
+			fg = t.TextAccent
+		} else if hovered {
+			bg = t.BrRowHover
+			fg = t.TextPrimary
+		}
+		rc := btn.rect
+		win32.FillRect(hdc, &rc, bg)
+		if !active {
+			win32.FrameRect(hdc, &rc, t.BrBorder)
+		}
+		win32.SetTextColor(hdc, fg)
+		win32.DrawText(hdc, btn.label, &rc, win32.DT_CENTER|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
+	}
+}
+
+func (a *App) isToolbarBtnActive(id string) bool {
+	switch id {
+	case "kind_all":
+		return a.kindFilter == 0
+	case "kind_txt":
+		return a.kindFilter == model.KindText
+	case "kind_img":
+		return a.kindFilter == model.KindImage
+	case "kind_file":
+		return a.kindFilter == model.KindFiles
+	case "case":
+		return a.caseSensitive
+	case "mode":
+		return a.searchMode == config.SearchModeRegex
+	default:
+		return false
+	}
+}
+
+func (a *App) handleToolbarClick(id string) {
+	switch id {
+	case "kind_all":
+		a.kindFilter = 0
+		a.refreshResults(true)
+	case "kind_txt":
+		a.kindFilter = model.KindText
+		a.refreshResults(true)
+	case "kind_img":
+		a.kindFilter = model.KindImage
+		a.refreshResults(true)
+	case "kind_file":
+		a.kindFilter = model.KindFiles
+		a.refreshResults(true)
+	case "mode":
+		a.cycleSearchMode()
+	case "case":
+		a.caseSensitive = !a.caseSensitive
+		a.refreshResults(true)
+	case "settings":
+		a.openSettingsDialog()
+	}
+	if a.searchEdit != 0 && !a.inModal {
+		win32.SetFocus(a.searchEdit)
+	}
+}
+
+func (a *App) paintStatusBar(hdc uintptr) {
+	t := a.theme
+	rc := a.statusRect
+	win32.FillRect(hdc, &rc, t.BrBgSurface)
+	oldPen := win32.SelectObject(hdc, t.PenBorder)
+	win32.DrawLine(hdc, rc.Left, rc.Top, rc.Right, rc.Top)
+	win32.SelectObject(hdc, oldPen)
+
+	win32.SetBkMode(hdc, win32.TRANSPARENT)
+	win32.SelectObject(hdc, t.FontSmall)
+
+	textRc := win32.RECT{
+		Left:   rc.Left + t.Scale(8),
+		Top:    rc.Top,
+		Right:  rc.Right - t.Scale(8),
+		Bottom: rc.Bottom,
+	}
+	if a.compileErr != nil {
+		win32.SetTextColor(hdc, t.TextError)
+		win32.DrawText(hdc, a.compileErr.Error(), &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
+		return
+	}
+
+	win32.SetTextColor(hdc, t.TextMuted)
+	status := fmt.Sprintf("%d / %d 条 · Enter 粘贴 · Shift+Enter 纯文本 · F3 预览 · Ctrl+R 切搜索", len(a.results), a.totalClips)
+	win32.DrawText(hdc, status, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
+}
+
+func (a *App) hitTestToolbar(x, y int32) string {
+	for _, btn := range a.toolbarBtns {
+		if x >= btn.rect.Left && x <= btn.rect.Right && y >= btn.rect.Top && y <= btn.rect.Bottom {
+			return btn.id
+		}
+	}
+	return ""
+}
+
+func (a *App) hitTestRow(x, y int32) int {
+	if y < a.listRect.Top || y >= a.listRect.Bottom || x < a.listRect.Left || x >= a.listRect.Right {
+		return -1
+	}
+	rowH := a.rowHeight()
+	if rowH <= 0 {
+		return -1
+	}
+	idx := a.scrollTop + int((y-a.listRect.Top)/rowH)
+	if idx < 0 || idx >= len(a.results) {
+		return -1
+	}
+	return idx
+}
+
+func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
+	a := activeApp
+	if a == nil {
+		return win32.DefWindowProc(hwnd, msg, wp, lp)
+	}
+
+	// Handle single-instance wakeup broadcast message.
+	if a.instance != nil && a.instance.WakeupMsg != 0 && msg == a.instance.WakeupMsg {
+		a.showPopup(0)
+		return 0
+	}
+
+	switch msg {
+	case win32.WM_CLIPBOARDUPDATE:
+		if a.listener != nil {
+			a.listener.HandleClipboardUpdate()
+		}
+		return 0
+
+	case win32.WM_HOTKEY:
+		if a.inModal {
+			return 0
+		}
+		switch int(wp) {
+		case hotkey.IDToggleWindow:
+			a.togglePopup(0)
+		case hotkey.IDToggleImages:
+			a.togglePopup(model.KindImage)
+		case hotkey.IDPastePlainLast:
+			a.pasteLatestPlainGlobal()
+		}
+		return 0
+
+	case win32.WM_TIMER:
+		if a.listener != nil && a.listener.HandleTimer(wp) {
+			return 0
+		}
+		switch wp {
+		case timerSearchDebounce:
+			win32.KillTimer(hwnd, timerSearchDebounce)
+			a.searchQuery = win32.GetWindowText(a.searchEdit)
+			a.refreshResults(true)
+			return 0
+		case timerCompactCheck:
+			go func() {
+				_, _ = a.store.Prune()
+			}()
+			return 0
+		}
+
+	case win32.WM_COMMAND:
+		id := win32.LOWORD(wp)
+		code := win32.HIWORD(wp)
+		if id == ctrlIDSearchEdit && code == win32.EN_CHANGE {
+			win32.SetTimer(hwnd, timerSearchDebounce, 30)
+			return 0
+		}
+
+	case win32.WM_CTLCOLOREDIT:
+		if a.theme != nil {
+			win32.SetTextColor(wp, a.theme.TextPrimary)
+			win32.SetBkColor(wp, a.theme.BgInput)
+			return a.theme.BrBgInput
+		}
+
+	case win32.WM_ERASEBKGND:
+		return 1
+
+	case win32.WM_PAINT:
+		a.paintMain(hwnd)
+		return 0
+
+	case win32.WM_SIZE:
+		a.layout()
+		win32.InvalidateRect(hwnd, nil, false)
+		return 0
+
+	case win32.WM_GETMINMAXINFO:
+		if lp != 0 && a.theme != nil {
+			win32.WriteMinMaxTrackSize(lp, a.theme.Scale(380), a.theme.Scale(320))
+		}
+		return 0
+
+	case win32.WM_DPICHANGED:
+		newDPI := uint32(win32.LOWORD(wp))
+		if a.theme != nil && newDPI != a.theme.DPI {
+			old := a.theme
+			a.theme = NewTheme(a.cfg.UI.Theme, newDPI)
+			old.Destroy()
+			if a.searchEdit != 0 {
+				win32.SendMessage(a.searchEdit, win32.WM_SETFONT, a.theme.FontUI, 1)
+			}
+			a.layout()
+			win32.InvalidateRect(hwnd, nil, true)
+		}
+		return 0
+
+	case win32.WM_ACTIVATE:
+		if win32.LOWORD(wp) == win32.WA_INACTIVE {
+			if a.cfg.UI.HideOnBlur && !a.inModal && a.previewHwnd == 0 {
+				a.hidePopup()
+			}
+		}
+		return 0
+
+	case win32.WM_MOUSEMOVE:
+		x := win32.GET_X_LPARAM(lp)
+		y := win32.GET_Y_LPARAM(lp)
+		win32.TrackMouseLeave(hwnd)
+		btnID := a.hitTestToolbar(x, y)
+		rowIdx := a.hitTestRow(x, y)
+		if btnID != a.hoverBtnID || rowIdx != a.hoverIdx {
+			a.hoverBtnID = btnID
+			a.hoverIdx = rowIdx
+			win32.InvalidateRect(hwnd, nil, false)
+		}
+		return 0
+
+	case win32.WM_MOUSELEAVE:
+		if a.hoverBtnID != "" || a.hoverIdx != -1 {
+			a.hoverBtnID = ""
+			a.hoverIdx = -1
+			win32.InvalidateRect(hwnd, nil, false)
+		}
+		return 0
+
+	case win32.WM_LBUTTONDOWN:
+		x := win32.GET_X_LPARAM(lp)
+		y := win32.GET_Y_LPARAM(lp)
+		if btnID := a.hitTestToolbar(x, y); btnID != "" {
+			a.handleToolbarClick(btnID)
+			return 0
+		}
+		if idx := a.hitTestRow(x, y); idx >= 0 {
+			a.selectedIdx = idx
+			win32.InvalidateRect(hwnd, nil, false)
+			if a.searchEdit != 0 {
+				win32.SetFocus(a.searchEdit)
+			}
+		}
+		return 0
+
+	case win32.WM_LBUTTONDBLCLK:
+		x := win32.GET_X_LPARAM(lp)
+		y := win32.GET_Y_LPARAM(lp)
+		if idx := a.hitTestRow(x, y); idx >= 0 {
+			a.selectedIdx = idx
+			shiftDown := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
+			a.pasteIndex(idx, shiftDown)
+		}
+		return 0
+
+	case win32.WM_RBUTTONUP:
+		x := win32.GET_X_LPARAM(lp)
+		y := win32.GET_Y_LPARAM(lp)
+		if idx := a.hitTestRow(x, y); idx >= 0 {
+			a.selectedIdx = idx
+			win32.InvalidateRect(hwnd, nil, false)
+			pt := win32.GetCursorPos()
+			a.showListContextMenu(pt.X, pt.Y)
+		}
+		return 0
+
+	case win32.WM_MOUSEWHEEL:
+		delta := win32.GET_WHEEL_DELTA_WPARAM(wp)
+		step := 3
+		if delta > 0 {
+			a.scrollTop -= step
+		} else {
+			a.scrollTop += step
+		}
+		a.updateScrollbar()
+		win32.InvalidateRect(hwnd, nil, false)
+		return 0
+
+	case win32.WM_VSCROLL:
+		code := win32.LOWORD(wp)
+		page := a.visibleRowCount()
+		switch code {
+		case win32.SB_LINEUP:
+			a.scrollTop--
+		case win32.SB_LINEDOWN:
+			a.scrollTop++
+		case win32.SB_PAGEUP:
+			a.scrollTop -= page
+		case win32.SB_PAGEDOWN:
+			a.scrollTop += page
+		case win32.SB_THUMBTRACK:
+			var si win32.SCROLLINFO
+			si.CbSize = uint32(unsafe.Sizeof(si))
+			si.FMask = win32.SIF_TRACKPOS
+			if win32.GetScrollInfo(hwnd, win32.SB_VERT, &si) {
+				a.scrollTop = int(si.NTrackPos)
+			}
+		}
+		a.updateScrollbar()
+		win32.InvalidateRect(hwnd, nil, false)
+		return 0
+
+	case wmTrayCallback:
+		switch uint32(lp) {
+		case win32.WM_LBUTTONUP, win32.WM_LBUTTONDBLCLK:
+			a.togglePopup(0)
+		case win32.WM_RBUTTONUP:
+			a.showTrayMenu()
+		}
+		return 0
+
+	case win32.WM_CLOSE:
+		a.hidePopup()
+		return 0
+
+	case win32.WM_ENDSESSION:
+		if wp != 0 {
+			_ = a.store.Close()
+		}
+		return 0
+
+	case win32.WM_DESTROY:
+		win32.PostQuitMessage(0)
+		return 0
+	}
+
+	return win32.DefWindowProc(hwnd, msg, wp, lp)
+}
+
+func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
+	a := activeApp
+	if a == nil {
+		return win32.DefWindowProc(hwnd, msg, wp, lp)
+	}
+
+	if msg == win32.WM_KEYDOWN {
+		ctrl := win32.GetKeyState(hotkey.VKControl)&-32768 != 0
+		shift := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
+		vk := uint32(wp)
+
+		switch vk {
+		case hotkey.VKDown:
+			a.moveSelection(1)
+			return 0
+		case hotkey.VKUp:
+			a.moveSelection(-1)
+			return 0
+		case hotkey.VKNext:
+			a.moveSelection(a.visibleRowCount())
+			return 0
+		case hotkey.VKPrior:
+			a.moveSelection(-a.visibleRowCount())
+			return 0
+		case hotkey.VKReturn:
+			if clip, ok := a.selectedClip(); ok {
+				a.pasteClip(clip, shift)
+			}
+			return 0
+		case hotkey.VKEscape:
+			if win32.GetWindowText(hwnd) != "" || a.kindFilter != 0 {
+				a.clearSearchAndFilters()
+			} else {
+				a.hidePopup()
+			}
+			return 0
+		case hotkey.VKSpace:
+			if !ctrl && !shift && win32.GetWindowText(hwnd) == "" {
+				if clip, ok := a.selectedClip(); ok {
+					a.openPreview(clip)
+					return 0
+				}
+			}
+		case hotkey.VKF1 + 2: // F3
+			if clip, ok := a.selectedClip(); ok {
+				a.openPreview(clip)
+			}
+			return 0
+		case hotkey.VKDelete:
+			if ctrl || win32.GetWindowText(hwnd) == "" {
+				a.deleteSelected()
+				return 0
+			}
+		}
+
+		if ctrl {
+			switch {
+			case vk == 'R':
+				a.cycleSearchMode()
+				return 0
+			case vk == 'P':
+				a.toggleSelectedPin()
+				return 0
+			case vk == 'E':
+				if clip, ok := a.selectedClip(); ok {
+					a.openEditorDialog(clip)
+				}
+				return 0
+			case vk == 'S':
+				a.saveSelectedImagePNG()
+				return 0
+			case vk == hotkey.VKOEMComma:
+				a.openSettingsDialog()
+				return 0
+			case vk >= '1' && vk <= '9':
+				a.pasteIndex(int(vk-'1'), shift)
+				return 0
+			case vk == '0':
+				a.pasteIndex(9, shift)
+				return 0
+			}
+		}
+	}
+
+	// Suppress beep on handled Return/Escape WM_CHAR
+	if msg == win32.WM_CHAR {
+		if uint32(wp) == hotkey.VKReturn || uint32(wp) == hotkey.VKEscape {
+			return 0
+		}
+	}
+
+	return win32.CallWindowProc(a.origEditWP, hwnd, msg, wp, lp)
+}

@@ -118,6 +118,19 @@ func ReadFromHGlobal(hMem uintptr) []byte {
 	return out
 }
 
+// WriteMinMaxTrackSize updates PtMinTrackSize on an OS-provided MINMAXINFO pointer (WM_GETMINMAXINFO lParam).
+func WriteMinMaxTrackSize(lp uintptr, minW, minH int32) {
+	if lp == 0 {
+		return
+	}
+	var mmi MINMAXINFO
+	sz := unsafe.Sizeof(mmi)
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&mmi)), lp, sz)
+	mmi.PtMinTrackSize.X = minW
+	mmi.PtMinTrackSize.Y = minH
+	procRtlMoveMemory.Call(lp, uintptr(unsafe.Pointer(&mmi)), sz)
+}
+
 // QueryProcessName returns the executable basename (e.g. "code.exe") for pid.
 func QueryProcessName(pid uint32) string {
 	if pid == 0 {
