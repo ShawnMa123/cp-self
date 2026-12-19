@@ -3,6 +3,7 @@
 package win32
 
 import (
+	"encoding/binary"
 	"syscall"
 	"unsafe"
 )
@@ -41,6 +42,8 @@ var (
 	procKillTimer                    = user32.NewProc("KillTimer")
 	procLoadCursorW                  = user32.NewProc("LoadCursorW")
 	procLoadIconW                    = user32.NewProc("LoadIconW")
+	procCreateIconFromResourceEx     = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon                  = user32.NewProc("DestroyIcon")
 	procSetCursor                    = user32.NewProc("SetCursor")
 	procGetCursorPos                 = user32.NewProc("GetCursorPos")
 	procSetFocus                     = user32.NewProc("SetFocus")
@@ -302,6 +305,80 @@ func LoadCursor(id uintptr) uintptr {
 
 func LoadIcon(id uintptr) uintptr {
 	r, _, _ := procLoadIconW.Call(0, id)
+	return r
+}
+
+func DestroyIcon(hIcon uintptr) {
+	if hIcon != 0 {
+		procDestroyIcon.Call(hIcon)
+	}
+}
+
+// CreateIconFromICO selects the best-matching resolution frame from a standard
+// Windows .ico buffer and creates an HICON scaled to desiredPx x desiredPx.
+func CreateIconFromICO(ico []byte, desiredPx int32) uintptr {
+	if len(ico) < 6 || binary.LittleEndian.Uint16(ico[0:2]) != 0 || binary.LittleEndian.Uint16(ico[2:4]) != 1 {
+		return 0
+	}
+	count := int(binary.LittleEndian.Uint16(ico[4:6]))
+	if count == 0 || len(ico) < 6+count*16 {
+		return 0
+	}
+	if desiredPx <= 0 {
+		desiredPx = 32
+	}
+
+	bestIdx := -1
+	bestDim := int32(0)
+	for i := 0; i < count; i++ {
+		off := 6 + i*16
+		dim := int32(ico[off])
+		if dim == 0 {
+			dim = 256
+		}
+		bytesInRes := int(binary.LittleEndian.Uint32(ico[off+8 : off+12]))
+		imgOff := int(binary.LittleEndian.Uint32(ico[off+12 : off+16]))
+		if bytesInRes <= 0 || imgOff < 0 || imgOff+bytesInRes > len(ico) {
+			continue
+		}
+		if bestIdx < 0 {
+			bestIdx = i
+			bestDim = dim
+			continue
+		}
+		// Prefer exact match, else smallest size >= desiredPx, else largest available.
+		if dim == desiredPx {
+			bestIdx = i
+			bestDim = dim
+			break
+		}
+		if bestDim < desiredPx {
+			if dim > bestDim {
+				bestIdx = i
+				bestDim = dim
+			}
+		} else if dim >= desiredPx && dim < bestDim {
+			bestIdx = i
+			bestDim = dim
+		}
+	}
+	if bestIdx < 0 {
+		return 0
+	}
+
+	entryOff := 6 + bestIdx*16
+	size := binary.LittleEndian.Uint32(ico[entryOff+8 : entryOff+12])
+	imgOff := binary.LittleEndian.Uint32(ico[entryOff+12 : entryOff+16])
+	payload := ico[imgOff : imgOff+size]
+	r, _, _ := procCreateIconFromResourceEx.Call(
+		uintptr(unsafe.Pointer(&payload[0])),
+		uintptr(len(payload)),
+		1,          // fIcon = TRUE
+		0x00030000, // dwVer
+		uintptr(desiredPx),
+		uintptr(desiredPx),
+		0, // LR_DEFAULTCOLOR
+	)
 	return r
 }
 

@@ -34,9 +34,10 @@ type TrayIcon struct {
 }
 
 func NewTrayIcon(hwnd uintptr) *TrayIcon {
+	_, smIcon := getAppIcons()
 	return &TrayIcon{
 		hwnd:  hwnd,
-		hIcon: win32.LoadIcon(win32.IDI_APPLICATION),
+		hIcon: smIcon,
 	}
 }
 

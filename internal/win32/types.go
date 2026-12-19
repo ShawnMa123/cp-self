@@ -276,6 +276,8 @@ const (
 	// SystemMetrics
 	SM_CXSCREEN = 0
 	SM_CYSCREEN = 1
+	SM_CXICON   = 11
+	SM_CXSMICON = 49
 
 	// DPI awareness context (-4 = PER_MONITOR_AWARE_V2)
 	DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ^uintptr(3)

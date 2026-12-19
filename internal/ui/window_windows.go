@@ -229,12 +229,14 @@ func (a *App) createMainWindow() error {
 	if err != nil {
 		return err
 	}
+	bigIcon, smIcon := getAppIcons()
 	wc := win32.WNDCLASSEXW{
 		CbSize:        uint32(unsafe.Sizeof(win32.WNDCLASSEXW{})),
 		Style:         win32.CS_HREDRAW | win32.CS_VREDRAW | win32.CS_DBLCLKS,
 		LpfnWndProc:   syscall.NewCallback(mainWndProc),
 		HInstance:     a.hInst,
-		HIcon:         win32.LoadIcon(win32.IDI_APPLICATION),
+		HIcon:         bigIcon,
+		HIconSm:       smIcon,
 		HCursor:       win32.LoadCursor(win32.IDC_ARROW),
 		LpszClassName: clsPtr,
 	}

@@ -92,11 +92,14 @@ func (a *App) openSettingsDialog() {
 
 	settingsClassOnce.Do(func() {
 		clsPtr, _ := syscall.UTF16PtrFromString(settingsClassName)
+		bigIcon, smIcon := getAppIcons()
 		wc := win32.WNDCLASSEXW{
 			CbSize:        uint32(unsafe.Sizeof(win32.WNDCLASSEXW{})),
 			Style:         win32.CS_HREDRAW | win32.CS_VREDRAW,
 			LpfnWndProc:   syscall.NewCallback(settingsWndProc),
 			HInstance:     a.hInst,
+			HIcon:         bigIcon,
+			HIconSm:       smIcon,
 			HCursor:       win32.LoadCursor(win32.IDC_ARROW),
 			LpszClassName: clsPtr,
 		}
