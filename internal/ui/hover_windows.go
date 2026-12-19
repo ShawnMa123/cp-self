@@ -19,11 +19,14 @@ import (
 const hoverClassName = "CpSelfHoverTipWnd"
 
 type hoverTipState struct {
-	hwnd   uintptr
-	clip   model.Clip
-	text   string
-	meta   string
-	img    *image.NRGBA
+	hwnd uintptr
+	clip model.Clip
+	text string
+	meta string
+	img  *image.NRGBA
+	bgra []byte
+	imgW int
+	imgH int
 }
 
 var (
@@ -102,15 +105,29 @@ func (a *App) openHoverTooltip(rowIdx int) {
 
 	if clip.Kind == model.KindImage && img != nil {
 		b := img.Bounds()
-		fw, fh := imgcodec.FitDimensions(b.Dx(), b.Dy(), int(t.Scale(340)), int(t.Scale(220)))
-		if fw < int(t.Scale(160)) {
-			fw = int(t.Scale(160))
+		maxPreviewW := int(t.Scale(360))
+		maxPreviewH := int(t.Scale(240))
+		fw, fh := imgcodec.FitDimensions(b.Dx(), b.Dy(), maxPreviewW, maxPreviewH)
+		if fw > 0 && fh > 0 {
+			// Pre-scale in pure Go (area-averaging) for crisp screenshots & instant 1:1 BitBlt.
+			fitted := imgcodec.ResizeFit(img, fw, fh)
+			fb := fitted.Bounds()
+			st.img = fitted
+			st.imgW = fb.Dx()
+			st.imgH = fb.Dy()
+			st.bgra = imgcodec.CompositeBGRA32BottomUp(fitted, t.RowBgR, t.RowBgG, t.RowBgB)
+			fw, fh = st.imgW, st.imgH
 		}
-		if fh < int(t.Scale(90)) {
-			fh = int(t.Scale(90))
+		boxW := fw
+		boxH := fh
+		if boxW < int(t.Scale(180)) {
+			boxW = int(t.Scale(180))
 		}
-		tipW = int32(fw) + pad*2
-		tipH = int32(fh) + pad*2 + footerH
+		if boxH < int(t.Scale(90)) {
+			boxH = int(t.Scale(90))
+		}
+		tipW = int32(boxW) + pad*2
+		tipH = int32(boxH) + pad*2 + footerH
 	} else {
 		tipW = t.Scale(380)
 		lines := countWrappedLines(bodyText, 48)
@@ -231,16 +248,16 @@ func paintHoverTip(hwnd uintptr, a *App, st *hoverTipState) {
 	footerH := t.Scale(22)
 	bodyBot := h - footerH
 
-	if st.img != nil {
-		b := st.img.Bounds()
+	if len(st.bgra) > 0 && st.imgW > 0 && st.imgH > 0 {
 		availW := int(w - pad*2)
 		availH := int(bodyBot - pad*2)
 		if availW > 10 && availH > 10 {
-			dw, dh := imgcodec.FitDimensions(b.Dx(), b.Dy(), availW, availH)
+			dw, dh := imgcodec.FitDimensions(st.imgW, st.imgH, availW, availH)
 			dx := pad + int32(availW-dw)/2
 			dy := pad + int32(availH-dh)/2
-			bgra := imgcodec.CompositeBGRA32BottomUp(st.img, t.RowBgR, t.RowBgG, t.RowBgB)
-			win32.StretchBGRA32BottomUp(memDC, dx, dy, int32(dw), int32(dh), int32(b.Dx()), int32(b.Dy()), bgra)
+			win32.StretchBGRA32BottomUp(memDC, dx, dy, int32(dw), int32(dh), int32(st.imgW), int32(st.imgH), st.bgra)
+			frameRc := win32.RECT{Left: dx, Top: dy, Right: dx + int32(dw), Bottom: dy + int32(dh)}
+			win32.FrameRect(memDC, &frameRc, t.BrBorder)
 		}
 	} else {
 		win32.SetBkMode(memDC, win32.TRANSPARENT)

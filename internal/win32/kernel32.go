@@ -118,6 +118,14 @@ func ReadFromHGlobal(hMem uintptr) []byte {
 	return out
 }
 
+// CopyMemory copies src bytes directly into a native destination pointer via RtlMoveMemory.
+func CopyMemory(dst uintptr, src []byte) {
+	if dst == 0 || len(src) == 0 {
+		return
+	}
+	procRtlMoveMemory.Call(dst, uintptr(unsafe.Pointer(&src[0])), uintptr(len(src)))
+}
+
 // WriteMinMaxTrackSize updates PtMinTrackSize on an OS-provided MINMAXINFO pointer (WM_GETMINMAXINFO lParam).
 func WriteMinMaxTrackSize(lp uintptr, minW, minH int32) {
 	if lp == 0 {

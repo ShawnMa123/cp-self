@@ -28,6 +28,9 @@ type previewState struct {
 	hwnd       uintptr
 	clip       model.Clip
 	img        *image.NRGBA
+	cachedW    int
+	cachedH    int
+	cachedBGRA []byte
 	textEdit   uintptr
 	origEditWP uintptr
 }
@@ -179,6 +182,9 @@ func (a *App) navigatePreview(delta int) {
 	clip := a.results[next].Clip.Clone()
 	st.clip = clip
 	st.img = nil
+	st.cachedW = 0
+	st.cachedH = 0
+	st.cachedBGRA = nil
 
 	headerH := a.theme.Scale(32)
 	cr := win32.GetClientRect(st.hwnd)
@@ -445,9 +451,15 @@ func paintPreview(hwnd uintptr, a *App, st *previewState) {
 			dw, dh := imgcodec.FitDimensions(b.Dx(), b.Dy(), availW, availH)
 			dx := pad + int32(availW-dw)/2
 			dy := headerH + pad + int32(availH-dh)/2
-			bgra := imgcodec.CompositeBGRA32BottomUp(st.img, t.RowBgR, t.RowBgG, t.RowBgB)
-			win32.StretchBGRA32BottomUp(memDC, dx, dy, int32(dw), int32(dh), int32(b.Dx()), int32(b.Dy()), bgra)
-			frameRc := win32.RECT{Left: dx, Top: dy, Right: dx + int32(dw), Bottom: dy + int32(dh)}
+			if st.cachedW != dw || st.cachedH != dh || len(st.cachedBGRA) == 0 {
+				fitted := imgcodec.ResizeFit(st.img, dw, dh)
+				fb := fitted.Bounds()
+				st.cachedW = fb.Dx()
+				st.cachedH = fb.Dy()
+				st.cachedBGRA = imgcodec.CompositeBGRA32BottomUp(fitted, t.RowBgR, t.RowBgG, t.RowBgB)
+			}
+			win32.StretchBGRA32BottomUp(memDC, dx, dy, int32(st.cachedW), int32(st.cachedH), int32(st.cachedW), int32(st.cachedH), st.cachedBGRA)
+			frameRc := win32.RECT{Left: dx, Top: dy, Right: dx + int32(st.cachedW), Bottom: dy + int32(st.cachedH)}
 			win32.FrameRect(memDC, &frameRc, t.BrBorder)
 		}
 	}
