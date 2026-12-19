@@ -336,14 +336,15 @@ func (a *App) trayTooltip() string {
 
 func (a *App) rowHeight() int32 {
 	t := a.theme
+	lineH := t.LineHeightUI
+	if lineH <= 0 {
+		lineH = t.Scale(19)
+	}
 	lines := a.cfg.UI.LinesPerRow
 	if lines <= 1 {
-		return t.Scale(24)
+		return lineH + t.Scale(8)
 	}
-	if lines == 2 {
-		return t.Scale(37)
-	}
-	return t.Scale(int32(8 + lines*15))
+	return int32(lines)*lineH + t.Scale(7)
 }
 
 func (a *App) layout() {
@@ -436,8 +437,11 @@ func (a *App) layout() {
 	// Seamless flat search edit vertically centered between kind button and right micro-buttons
 	editLeft := a.bottomBarRect.Left + padX + kindW + t.Scale(6)
 	editRight := rx - t.Scale(4)
-	editH := t.Scale(18)
-	editY := a.bottomBarRect.Top + (bottomH-editH)/2 + t.Scale(1)
+	editH := t.LineHeightUI + t.Scale(2)
+	if editH < t.Scale(20) {
+		editH = t.Scale(20)
+	}
+	editY := a.bottomBarRect.Top + (bottomH-editH)/2
 	if a.searchEdit != 0 && editRight > editLeft+t.Scale(40) {
 		win32.MoveWindow(a.searchEdit, editLeft, editY, editRight-editLeft, editH, true)
 	}

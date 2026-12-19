@@ -334,7 +334,7 @@ func (a *App) paintImageRowContent(
 	if line1Right < textX+t.Scale(60) {
 		line1Right = right
 	}
-	a.paintSingleLineHighlighted(hdc, clip.Description, 0, spans, textX, line1Top, line1Right, textColor)
+	a.paintSingleLineHighlighted(hdc, clip.Description, 0, spans, textX, line1Top, line1Right, bottom, textColor)
 
 	var metaParts []string
 	if clip.SourceApp != "" {
@@ -346,13 +346,16 @@ func (a *App) paintImageRowContent(
 	if len(metaParts) > 0 {
 		win32.SelectObject(hdc, t.FontSmall)
 		win32.SetTextColor(hdc, t.TextMuted)
-		metaRc := win32.RECT{
-			Left:   textX,
-			Top:    top + t.Scale(19),
-			Right:  right,
-			Bottom: bottom - t.Scale(2),
+		metaTop := line1Top + t.LineHeightUI
+		if metaTop+t.LineHeightSmall <= bottom {
+			metaRc := win32.RECT{
+				Left:   textX,
+				Top:    metaTop,
+				Right:  right,
+				Bottom: bottom - t.Scale(1),
+			}
+			win32.DrawText(hdc, strings.Join(metaParts, " · "), &metaRc, win32.DT_LEFT|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 		}
-		win32.DrawText(hdc, strings.Join(metaParts, " · "), &metaRc, win32.DT_LEFT|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 	}
 }
 
@@ -368,7 +371,10 @@ func (a *App) paintHighlightedLines(
 	if maxLines < 1 {
 		maxLines = 2
 	}
-	lineH := t.Scale(16)
+	lineH := t.LineHeightUI
+	if lineH <= 0 {
+		lineH = t.Scale(19)
+	}
 
 	lineStart := 0
 	lineIdx := 0
@@ -396,7 +402,7 @@ func (a *App) paintHighlightedLines(
 		if lineIdx == 0 {
 			lineRight = firstLineRight
 		}
-		a.paintSingleLineHighlighted(hdc, line, lineStart, spans, left, y, lineRight, textColor)
+		a.paintSingleLineHighlighted(hdc, line, lineStart, spans, left, y, lineRight, bottom, textColor)
 		lineStart = nextStart
 		lineIdx++
 	}
@@ -407,7 +413,7 @@ func (a *App) paintSingleLineHighlighted(
 	line string,
 	lineByteOffset int,
 	spans [][2]int,
-	x, y, maxRight int32,
+	x, y, maxRight, maxBottom int32,
 	textColor uint32,
 ) {
 	if line == "" || maxRight <= x {
@@ -415,6 +421,14 @@ func (a *App) paintSingleLineHighlighted(
 	}
 	t := a.theme
 	win32.SelectObject(hdc, t.FontUI)
+	lineH := t.LineHeightUI
+	if lineH <= 0 {
+		lineH = t.Scale(19)
+	}
+	lineBottom := y + lineH + 1
+	if maxBottom > y && lineBottom > maxBottom {
+		lineBottom = maxBottom
+	}
 
 	lineEndOff := lineByteOffset + len(line)
 	var relSpans [][2]int
@@ -437,14 +451,13 @@ func (a *App) paintSingleLineHighlighted(
 
 	if len(relSpans) == 0 {
 		win32.SetTextColor(hdc, textColor)
-		rc := win32.RECT{Left: x, Top: y, Right: maxRight, Bottom: y + t.Scale(16)}
+		rc := win32.RECT{Left: x, Top: y, Right: maxRight, Bottom: lineBottom}
 		win32.DrawText(hdc, line, &rc, win32.DT_LEFT|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 		return
 	}
 
 	curX := x
 	pos := 0
-	lineH := t.Scale(15)
 	drawSeg := func(seg string, hi bool) {
 		if seg == "" || curX >= maxRight {
 			return
@@ -457,7 +470,7 @@ func (a *App) paintSingleLineHighlighted(
 		}
 		sz := win32.GetTextExtent(hdc, fitted)
 		if hi {
-			hiRc := win32.RECT{Left: curX, Top: y, Right: curX + sz.CX, Bottom: y + lineH}
+			hiRc := win32.RECT{Left: curX, Top: y, Right: curX + sz.CX, Bottom: lineBottom}
 			win32.FillRect(hdc, &hiRc, t.BrHighlight)
 			win32.SetTextColor(hdc, t.TextHi)
 		} else {

@@ -120,7 +120,11 @@ func (a *App) openHoverTooltip(rowIdx int) {
 		if lines > 14 {
 			lines = 14
 		}
-		tipH = int32(lines)*t.Scale(17) + pad*2 + footerH
+		lineStep := t.LineHeightUI
+		if lineStep <= 0 {
+			lineStep = t.Scale(19)
+		}
+		tipH = int32(lines)*lineStep + pad*2 + footerH
 		if tipH > t.Scale(280) {
 			tipH = t.Scale(280)
 		}

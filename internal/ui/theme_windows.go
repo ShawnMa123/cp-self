@@ -68,6 +68,10 @@ type Theme struct {
 	FontTiny      uintptr
 	FontVert      uintptr
 	FontMono      uintptr
+
+	// Measured GDI cell heights for current DPI to prevent descender clipping (g/p/q/y).
+	LineHeightUI    int32
+	LineHeightSmall int32
 }
 
 func NewTheme(mode config.ThemeMode, dpi uint32) *Theme {
@@ -161,7 +165,25 @@ func NewTheme(mode config.ThemeMode, dpi uint32) *Theme {
 	t.FontTiny = win32.CreateFont("Segoe UI", t.Scale(10), win32.FW_NORMAL)
 	t.FontVert = win32.CreateFontRotated("Segoe UI", t.Scale(12), win32.FW_SEMIBOLD, 2700)
 	t.FontMono = win32.CreateFont("Consolas", t.Scale(13), win32.FW_NORMAL)
+
+	t.LineHeightUI = measureFontLineHeight(t.FontUI, t.Scale(19))
+	t.LineHeightSmall = measureFontLineHeight(t.FontSmall, t.Scale(16))
 	return t
+}
+
+func measureFontLineHeight(hFont uintptr, fallback int32) int32 {
+	hdc := win32.GetDC(0)
+	if hdc == 0 {
+		return fallback
+	}
+	defer win32.ReleaseDC(0, hdc)
+	old := win32.SelectObject(hdc, hFont)
+	sz := win32.GetTextExtent(hdc, "Agpqy国中")
+	win32.SelectObject(hdc, old)
+	if sz.CY <= 0 {
+		return fallback
+	}
+	return sz.CY
 }
 
 func (t *Theme) Scale(px int32) int32 {
