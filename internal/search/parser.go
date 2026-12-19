@@ -14,6 +14,7 @@ type Options struct {
 	Mode          config.SearchMode
 	CaseSensitive bool
 	FullText      bool
+	PinnedOnly    bool
 	KindFilter    model.ClipKind // 0 means all kinds
 }
 
@@ -25,6 +26,7 @@ type ParsedQuery struct {
 	CaseSensitive bool
 	FullText      bool
 	TagOnly       bool
+	PinnedOnly    bool
 	KindFilter    model.ClipKind
 
 	expr         boolNode
@@ -33,7 +35,7 @@ type ParsedQuery struct {
 	regex        *regexp.Regexp
 }
 
-// ParseQuery parses prefixes (/f, /q, /r, /img, /txt, /file) and compiles the query body.
+// ParseQuery parses prefixes (/f, /q, /r, /pin, /img, /txt, /file) and compiles the query body.
 func ParseQuery(raw string, opts Options) (*ParsedQuery, error) {
 	mode := opts.Mode
 	if mode == "" {
@@ -44,6 +46,7 @@ func ParseQuery(raw string, opts Options) (*ParsedQuery, error) {
 		EffectiveMode: mode,
 		CaseSensitive: opts.CaseSensitive,
 		FullText:      opts.FullText,
+		PinnedOnly:    opts.PinnedOnly,
 		KindFilter:    opts.KindFilter,
 	}
 
@@ -62,6 +65,10 @@ func ParseQuery(raw string, opts Options) (*ParsedQuery, error) {
 				consumed = true
 			case "r":
 				pq.EffectiveMode = config.SearchModeRegex
+				rest = after
+				consumed = true
+			case "pin", "pinned":
+				pq.PinnedOnly = true
 				rest = after
 				consumed = true
 			case "img", "image":
@@ -136,7 +143,7 @@ func popPrefix(s string) (cmd string, after string, ok bool) {
 	}
 	cmd = strings.ToLower(s[1:end])
 	switch cmd {
-	case "f", "q", "r", "img", "image", "txt", "text", "file", "files":
+	case "f", "q", "r", "pin", "pinned", "img", "image", "txt", "text", "file", "files":
 		if end == len(s) {
 			return cmd, "", true
 		}

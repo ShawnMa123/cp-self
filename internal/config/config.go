@@ -98,11 +98,12 @@ type WindowGeometry struct {
 }
 
 type UIConfig struct {
-	Theme       ThemeMode      `json:"theme"`
-	LinesPerRow int            `json:"lines_per_row"`
-	AlwaysOnTop bool           `json:"always_on_top"`
-	HideOnBlur  bool           `json:"hide_on_blur"`
-	Geometry    WindowGeometry `json:"geometry"`
+	Theme        ThemeMode      `json:"theme"`
+	LinesPerRow  int            `json:"lines_per_row"`
+	AlwaysOnTop  bool           `json:"always_on_top"`
+	HideOnBlur   bool           `json:"hide_on_blur"`
+	HoverPreview bool           `json:"hover_preview"`
+	Geometry     WindowGeometry `json:"geometry"`
 }
 
 type Config struct {
@@ -171,10 +172,11 @@ func Default() *Config {
 			UpdateTimestampOnPaste: false,
 		},
 		UI: UIConfig{
-			Theme:       ThemeLight,
-			LinesPerRow: 2,
-			AlwaysOnTop: true,
-			HideOnBlur:  true,
+			Theme:        ThemeLight,
+			LinesPerRow:  2,
+			AlwaysOnTop:  true,
+			HideOnBlur:   true,
+			HoverPreview: true,
 			Geometry: WindowGeometry{
 				Width:        460,
 				Height:       540,

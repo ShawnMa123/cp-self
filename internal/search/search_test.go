@@ -170,6 +170,24 @@ func TestPrefixesFullTextTagInlineRegexAndKinds(t *testing.T) {
 	if got := uniClips[0].Description[sp[0]:sp[1]]; !strings.EqualFold(got, "ABC") {
 		t.Fatalf("unicode span extracted %q, want ABC", got)
 	}
+	// /pin prefix and PinnedOnly option
+	pinClips := []model.Clip{
+		{ID: 1, Kind: model.KindText, Description: "normal note", Pinned: false},
+		{ID: 2, Kind: model.KindText, Description: "pinned sql template", Pinned: true},
+		{ID: 3, Kind: model.KindImage, Description: "pinned diagram", Pinned: true},
+	}
+	res = Execute(context.Background(), pinClips, "/pin", Options{Mode: config.SearchModeWildcard}, nil)
+	if len(res.Items) != 2 || !res.PinnedOnly {
+		t.Fatalf("expected 2 pinned items from /pin, got %d (PinnedOnly=%v)", len(res.Items), res.PinnedOnly)
+	}
+	res = Execute(context.Background(), pinClips, "/pin /txt sql", Options{Mode: config.SearchModeWildcard}, nil)
+	if len(res.Items) != 1 || res.Items[0].Clip.ID != 2 {
+		t.Fatalf("expected clip 2 from /pin /txt sql, got %+v", res.Items)
+	}
+	res = Execute(context.Background(), pinClips, "", Options{Mode: config.SearchModeWildcard, PinnedOnly: true}, nil)
+	if len(res.Items) != 2 {
+		t.Fatalf("expected 2 pinned items from PinnedOnly option, got %d", len(res.Items))
+	}
 }
 
 func BenchmarkSearchRegex10000(b *testing.B) {

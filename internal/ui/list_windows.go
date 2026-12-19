@@ -96,7 +96,7 @@ func (a *App) paintList(hdc uintptr, listRect win32.RECT) {
 	needScroll := len(a.results) > a.visibleRowCount()
 	contentRight := listRect.Right
 	if needScroll {
-		contentRight -= t.Scale(6)
+		contentRight -= t.Scale(8)
 	}
 
 	for idx := start; idx < end; idx++ {
@@ -123,44 +123,69 @@ func (a *App) paintList(hdc uintptr, listRect win32.RECT) {
 	}
 }
 
-func (a *App) paintSlimScrollbar(hdc uintptr, listRect win32.RECT) {
+func (a *App) scrollbarGeometry(listRect win32.RECT) (hitRect, thumbRect win32.RECT, maxScroll int, ok bool) {
 	t := a.theme
 	total := len(a.results)
 	page := a.visibleRowCount()
-	if total <= page || page <= 0 {
-		return
+	if t == nil || total <= page || page <= 0 {
+		return win32.RECT{}, win32.RECT{}, 0, false
 	}
-	trackH := listRect.Bottom - listRect.Top - t.Scale(4)
+	trackTop := listRect.Top + t.Scale(2)
+	trackBot := listRect.Bottom - t.Scale(2)
+	trackH := trackBot - trackTop
 	if trackH <= 0 {
-		return
+		return win32.RECT{}, win32.RECT{}, 0, false
 	}
 	thumbH := int32(int64(trackH) * int64(page) / int64(total))
-	minThumb := t.Scale(22)
+	minThumb := t.Scale(24)
 	if thumbH < minThumb {
 		thumbH = minThumb
 	}
 	if thumbH > trackH {
 		thumbH = trackH
 	}
-	maxScroll := total - page
-	thumbY := listRect.Top + t.Scale(2)
+	maxScroll = total - page
+	thumbY := trackTop
 	if maxScroll > 0 {
 		thumbY += int32(int64(trackH-thumbH) * int64(a.scrollTop) / int64(maxScroll))
 	}
+	hitW := t.Scale(10)
 	barW := t.Scale(4)
-	rc := win32.RECT{
+	if a.sbHover || a.sbDragging {
+		barW = t.Scale(6)
+	}
+	hitRect = win32.RECT{
+		Left:   listRect.Right - hitW,
+		Top:    trackTop,
+		Right:  listRect.Right,
+		Bottom: trackBot,
+	}
+	thumbRect = win32.RECT{
 		Left:   listRect.Right - barW - t.Scale(1),
 		Top:    thumbY,
 		Right:  listRect.Right - t.Scale(1),
 		Bottom: thumbY + thumbH,
 	}
-	win32.FillRect(hdc, &rc, t.BrScrollThumb)
+	return hitRect, thumbRect, maxScroll, true
+}
+
+func (a *App) paintSlimScrollbar(hdc uintptr, listRect win32.RECT) {
+	_, thumbRc, _, ok := a.scrollbarGeometry(listRect)
+	if !ok {
+		return
+	}
+	brush := a.theme.BrScrollThumb
+	if a.sbDragging {
+		brush = a.theme.BrAccent
+	}
+	win32.FillRect(hdc, &thumbRc, brush)
 }
 
 func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.RECT) {
 	t := a.theme
 	clip := &item.Clip
-	selected := idx == a.selectedIdx
+	multiSel := a.isMultiSelected(clip.ID)
+	selected := idx == a.selectedIdx || multiSel
 	hovered := idx == a.hoverIdx && !selected
 
 	bgBrush := t.BrBgMain
@@ -180,8 +205,16 @@ func (a *App) paintRow(hdc uintptr, idx int, item *search.MatchResult, rc win32.
 	}
 	win32.FillRect(hdc, &rc, bgBrush)
 
-	// 2px left accent bar marks previously pasted items for quick visual history tracking.
-	if clip.LastPastedAt > 0 {
+	// 2px left accent bar marks multi-selected or previously pasted items.
+	if multiSel && len(a.multiSel) > 1 {
+		selBar := win32.RECT{
+			Left:   rc.Left + 1,
+			Top:    rc.Top,
+			Right:  rc.Left + 1 + t.Scale(3),
+			Bottom: rc.Bottom,
+		}
+		win32.FillRect(hdc, &selBar, t.BrAccent)
+	} else if clip.LastPastedAt > 0 {
 		pastedRc := win32.RECT{
 			Left:   rc.Left + 1,
 			Top:    rc.Top,

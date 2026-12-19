@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -798,28 +799,162 @@ func (s *Store) MarkPasted(id int64, updateTimestamp bool) error {
 
 // Delete removes a clip by ID.
 func (s *Store) Delete(id int64) error {
-	s.mu.Lock()
-	if _, ok := s.byID[id]; !ok {
-		s.mu.Unlock()
-		return nil
+	_, err := s.DeleteBatch([]int64{id})
+	return err
+}
+
+// DeleteBatch removes multiple clips by ID in one transaction and returns the
+// cloned deleted clips (in caller-requested order) so callers can support undo.
+func (s *Store) DeleteBatch(ids []int64) ([]model.Clip, error) {
+	if len(ids) == 0 {
+		return nil, nil
 	}
-	rec := WALRecord{Op: OpDelete, ID: id}
-	if err := s.wal.Append(rec); err != nil {
+	s.mu.Lock()
+	var deleted []model.Clip
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		c, ok := s.byID[id]
+		if !ok {
+			continue
+		}
+		rec := WALRecord{Op: OpDelete, ID: id}
+		if err := s.wal.Append(rec); err != nil {
+			s.mu.Unlock()
+			return deleted, err
+		}
+		deleted = append(deleted, c.Clone())
+		s.applyWALRecord(rec)
+		s.walOps++
+	}
+	if len(deleted) == 0 {
 		s.mu.Unlock()
-		return err
+		return nil, nil
 	}
 	_ = s.wal.Sync()
-	s.applyWALRecord(rec)
-	s.walOps++
-	if s.walOps >= s.opts.CompactAfterOps {
-		_ = s.compactLocked()
+	// Defer blob-GC compaction on DeleteBatch so immediate Ctrl+Z undo can restore
+	// deleted clips (including image blobs) losslessly.
+	cb := s.onChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return deleted, nil
+}
+
+// Restore re-inserts previously deleted clips (preserving their metadata, pin state,
+// and blob references) for undo support. Clips whose ID already exists are skipped.
+func (s *Store) Restore(clips []model.Clip) (int, error) {
+	if len(clips) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	restored := 0
+	for i := range clips {
+		c := clips[i].Clone()
+		if c.ID <= 0 {
+			c.ID = s.nextID
+			s.nextID++
+		}
+		if _, exists := s.byID[c.ID]; exists {
+			continue
+		}
+		rec := WALRecord{Op: OpAdd, Clip: &c}
+		if err := s.wal.Append(rec); err != nil {
+			s.mu.Unlock()
+			return restored, err
+		}
+		s.applyWALRecord(rec)
+		s.walOps++
+		restored++
+	}
+	if restored == 0 {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	_ = s.wal.Sync()
+	s.sortClipsLocked()
+	cb := s.onChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return restored, nil
+}
+
+// ClearUnpinned removes all non-pinned clips and immediately compacts + GCs orphan blobs.
+func (s *Store) ClearUnpinned() (int, error) {
+	s.mu.Lock()
+	removed := 0
+	kept := make([]*model.Clip, 0, len(s.clips))
+	for _, c := range s.clips {
+		if c.Pinned {
+			kept = append(kept, c)
+			continue
+		}
+		delete(s.byID, c.ID)
+		if c.ContentHash != "" && s.byHash[c.ContentHash] == c {
+			delete(s.byHash, c.ContentHash)
+		}
+		removed++
+	}
+	s.clips = kept
+	s.viewDirty = true
+	if err := s.compactLocked(); err != nil {
+		s.mu.Unlock()
+		return removed, err
 	}
 	cb := s.onChange
 	s.mu.Unlock()
 	if cb != nil {
 		cb()
 	}
-	return nil
+	return removed, nil
+}
+
+// StorageStats summarizes clip counts and on-disk storage consumption of the portable data directory.
+type StorageStats struct {
+	TotalClips    int
+	PinnedClips   int
+	UnpinnedClips int
+	BlobBytes     int64
+	TotalBytes    int64
+}
+
+// Stats returns live clip counts and exact disk usage of DataDir and its blobs subdirectory.
+func (s *Store) Stats() StorageStats {
+	s.mu.RLock()
+	st := StorageStats{
+		TotalClips: len(s.clips),
+	}
+	for _, c := range s.clips {
+		if c.Pinned {
+			st.PinnedClips++
+		} else {
+			st.UnpinnedClips++
+		}
+	}
+	dataDir := s.opts.DataDir
+	blobRoot := s.blobs.root
+	s.mu.RUnlock()
+
+	_ = filepath.WalkDir(dataDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, statErr := d.Info(); statErr == nil {
+			sz := info.Size()
+			st.TotalBytes += sz
+			if strings.HasPrefix(path, blobRoot) {
+				st.BlobBytes += sz
+			}
+		}
+		return nil
+	})
+	return st
 }
 
 // ReadFormatBlob reads the raw payload for a specific clipboard format of clip.

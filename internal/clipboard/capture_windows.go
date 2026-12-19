@@ -3,7 +3,6 @@
 package clipboard
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -55,21 +54,19 @@ func Capture(hwnd uintptr, cfg *config.Config, st *store.Store) (*model.Clip, bo
 	}
 
 	// Fast privacy & anti-loop checks while clipboard is open.
-	if fmts.SelfIgnore != 0 && win32.IsClipboardFormatAvailable(fmts.SelfIgnore) {
+	sig := PrivacySignals{
+		HasSelfIgnore:          fmts.SelfIgnore != 0 && win32.IsClipboardFormatAvailable(fmts.SelfIgnore),
+		HasExcludeMonitor:      fmts.ExcludeMonitor != 0 && win32.IsClipboardFormatAvailable(fmts.ExcludeMonitor),
+		HasCanIncludeInHistory: fmts.CanIncludeInHistory != 0 && win32.IsClipboardFormatAvailable(fmts.CanIncludeInHistory),
+		HasViewerIgnore:        fmts.ViewerIgnore != 0 && win32.IsClipboardFormatAvailable(fmts.ViewerIgnore),
+		HasConcealedType:       fmts.ConcealedType != 0 && win32.IsClipboardFormatAvailable(fmts.ConcealedType),
+	}
+	if sig.HasCanIncludeInHistory {
+		sig.CanIncludeRaw = win32.ReadFromHGlobal(win32.GetClipboardData(fmts.CanIncludeInHistory))
+	}
+	if ShouldIgnoreByPrivacy(sig) {
 		win32.CloseClipboard()
 		return nil, false, nil
-	}
-	if fmts.ExcludeMonitor != 0 && win32.IsClipboardFormatAvailable(fmts.ExcludeMonitor) {
-		win32.CloseClipboard()
-		return nil, false, nil
-	}
-	if fmts.CanIncludeInHistory != 0 && win32.IsClipboardFormatAvailable(fmts.CanIncludeInHistory) {
-		if raw := win32.ReadFromHGlobal(win32.GetClipboardData(fmts.CanIncludeInHistory)); len(raw) >= 4 {
-			if binary.LittleEndian.Uint32(raw[:4]) == 0 {
-				win32.CloseClipboard()
-				return nil, false, nil
-			}
-		}
 	}
 
 	hasHDROP := win32.IsClipboardFormatAvailable(win32.CF_HDROP)

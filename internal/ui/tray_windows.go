@@ -10,15 +10,17 @@ import (
 )
 
 const (
-	wmTrayCallback = win32.WM_APP + 10
-	wmImportDone   = win32.WM_APP + 11
-	wmSearchDone   = win32.WM_APP + 12
-	trayIconID     = 1
+	wmTrayCallback   = win32.WM_APP + 10
+	wmImportDone     = win32.WM_APP + 11
+	wmSearchDone     = win32.WM_APP + 12
+	wmImportProgress = win32.WM_APP + 13
+	trayIconID       = 1
 
 	trayMenuOpen     = 4001
 	trayMenuSettings = 4002
 	trayMenuImportDB = 4007
 	trayMenuPause    = 4003
+	trayMenuPause5m  = 4008
 	trayMenuTheme    = 4004
 	trayMenuDataDir  = 4005
 	trayMenuExit     = 4006

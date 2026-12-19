@@ -88,6 +88,9 @@ var (
 	procSetProcessDpiAwarenessCtx    = user32.NewProc("SetProcessDpiAwarenessContext")
 	procGetDpiForWindow              = user32.NewProc("GetDpiForWindow")
 	procEnableWindow                 = user32.NewProc("EnableWindow")
+	procSetCapture                   = user32.NewProc("SetCapture")
+	procReleaseCapture               = user32.NewProc("ReleaseCapture")
+	procClientToScreen               = user32.NewProc("ClientToScreen")
 )
 
 func EnablePerMonitorDPI() {
@@ -575,6 +578,20 @@ func EnableWindow(hwnd uintptr, enable bool) {
 		v = 1
 	}
 	procEnableWindow.Call(hwnd, v)
+}
+
+func SetCapture(hwnd uintptr) uintptr {
+	r, _, _ := procSetCapture.Call(hwnd)
+	return r
+}
+
+func ReleaseCapture() {
+	procReleaseCapture.Call()
+}
+
+func ClientToScreen(hwnd uintptr, pt POINT) POINT {
+	procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+	return pt
 }
 
 // GetWindowProcessAndTitle resolves the owning executable name and title for hwnd.

@@ -15,6 +15,8 @@ type FormatIDs struct {
 	RTF                 uint32
 	ExcludeMonitor      uint32
 	CanIncludeInHistory uint32
+	ViewerIgnore        uint32
+	ConcealedType       uint32
 	SelfIgnore          uint32
 }
 
@@ -32,6 +34,8 @@ func Formats() FormatIDs {
 			RTF:                 win32.RegisterClipboardFormat("Rich Text Format"),
 			ExcludeMonitor:      win32.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing"),
 			CanIncludeInHistory: win32.RegisterClipboardFormat("CanIncludeInClipboardHistory"),
+			ViewerIgnore:        win32.RegisterClipboardFormat("Clipboard Viewer Ignore"),
+			ConcealedType:       win32.RegisterClipboardFormat("org.nspasteboard.ConcealedType"),
 			SelfIgnore:          win32.RegisterClipboardFormat("CpSelfIgnoreFormat"),
 		}
 	})

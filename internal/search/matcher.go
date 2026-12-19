@@ -32,6 +32,7 @@ type QueryResult struct {
 	EffectiveKind model.ClipKind
 	FullText      bool
 	TagOnly       bool
+	PinnedOnly    bool
 	CompileErr    error
 }
 
@@ -50,16 +51,17 @@ func Execute(ctx context.Context, clips []model.Clip, rawQuery string, opts Opti
 		EffectiveKind: pq.KindFilter,
 		FullText:      pq.FullText,
 		TagOnly:       pq.TagOnly,
+		PinnedOnly:    pq.PinnedOnly,
 		CompileErr:    err,
 	}
 
 	if err != nil {
-		res.Items = filterKindOnly(clips, pq.KindFilter)
+		res.Items = filterKindAndPin(clips, pq.KindFilter, pq.PinnedOnly)
 		return res
 	}
 
 	if pq.Body == "" {
-		res.Items = filterKindOnly(clips, pq.KindFilter)
+		res.Items = filterKindAndPin(clips, pq.KindFilter, pq.PinnedOnly)
 		return res
 	}
 
@@ -185,6 +187,9 @@ func executeRange(ctx context.Context, clips []model.Clip, pq *ParsedQuery, load
 }
 
 func matchSingleClip(c *model.Clip, pq *ParsedQuery, loader FullTextLoader) (MatchResult, bool) {
+	if pq.PinnedOnly && !c.Pinned {
+		return MatchResult{}, false
+	}
 	if pq.KindFilter != 0 && c.Kind != pq.KindFilter {
 		return MatchResult{}, false
 	}
@@ -251,9 +256,12 @@ func matchSingleClip(c *model.Clip, pq *ParsedQuery, loader FullTextLoader) (Mat
 	return MatchResult{}, false
 }
 
-func filterKindOnly(clips []model.Clip, kind model.ClipKind) []MatchResult {
+func filterKindAndPin(clips []model.Clip, kind model.ClipKind, pinnedOnly bool) []MatchResult {
 	items := make([]MatchResult, 0, len(clips))
 	for i := range clips {
+		if pinnedOnly && !clips[i].Pinned {
+			continue
+		}
 		if kind != 0 && clips[i].Kind != kind {
 			continue
 		}

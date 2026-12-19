@@ -131,6 +131,16 @@ func WriteMinMaxTrackSize(lp uintptr, minW, minH int32) {
 	procRtlMoveMemory.Call(lp, uintptr(unsafe.Pointer(&mmi)), sz)
 }
 
+// ReadRectPtr safely copies a RECT from an OS-provided lParam pointer (e.g., WM_DPICHANGED).
+func ReadRectPtr(lp uintptr) RECT {
+	var rc RECT
+	if lp == 0 {
+		return rc
+	}
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&rc)), lp, unsafe.Sizeof(rc))
+	return rc
+}
+
 // QueryProcessName returns the executable basename (e.g. "code.exe") for pid.
 func QueryProcessName(pid uint32) string {
 	if pid == 0 {

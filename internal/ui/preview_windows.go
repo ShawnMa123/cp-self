@@ -42,6 +42,7 @@ func (a *App) openPreview(clip *model.Clip) {
 	if clip == nil {
 		return
 	}
+	a.closeHoverTooltip()
 	// Toggle closed if already previewing this exact clip.
 	if curPreview != nil && curPreview.hwnd != 0 && curPreview.clip.ID == clip.ID {
 		a.closePreview()
@@ -152,6 +153,76 @@ func (a *App) openPreview(clip *model.Clip) {
 	}
 }
 
+func (a *App) navigatePreview(delta int) {
+	st := curPreview
+	if st == nil || st.hwnd == 0 || len(a.results) == 0 {
+		return
+	}
+	next := a.selectedIdx + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(a.results) {
+		next = len(a.results) - 1
+	}
+	if next == a.selectedIdx && st.clip.ID == a.results[next].Clip.ID {
+		return
+	}
+	a.selectedIdx = next
+	a.anchorIdx = next
+	a.ensureSelectedVisible()
+	win32.InvalidateRect(a.hwnd, nil, false)
+
+	clip := a.results[next].Clip.Clone()
+	st.clip = clip
+	st.img = nil
+
+	headerH := a.theme.Scale(32)
+	cr := win32.GetClientRect(st.hwnd)
+	posLabel := fmt.Sprintf("[%d/%d]", next+1, len(a.results))
+
+	if clip.Kind == model.KindImage {
+		if st.textEdit != 0 {
+			win32.ShowWindow(st.textEdit, win32.SW_HIDE)
+		}
+		if rawPNG, err := a.store.ReadFormatBlob(&clip, model.FormatPNG); err == nil {
+			if img, decErr := imgcodec.DecodePNG(rawPNG); decErr == nil {
+				st.img = img
+			}
+		}
+		win32.SetWindowText(st.hwnd, fmt.Sprintf("图片预览 (%dx%d) %s - cp-self", clip.ImageWidth, clip.ImageHeight, posLabel))
+		win32.SetFocus(st.hwnd)
+	} else {
+		fullText, _ := a.store.ReadFullText(&clip)
+		normalized := strings.ReplaceAll(strings.ReplaceAll(fullText, "\r\n", "\n"), "\n", "\r\n")
+		if st.textEdit == 0 {
+			edit, err := win32.CreateWindowEx(
+				0,
+				"EDIT",
+				normalized,
+				win32.WS_CHILD|win32.WS_VISIBLE|win32.WS_VSCROLL|win32.WS_HSCROLL|
+					win32.ES_MULTILINE|win32.ES_READONLY|win32.ES_AUTOVSCROLL|win32.ES_AUTOHSCROLL,
+				0, headerH, cr.Right-cr.Left, (cr.Bottom-cr.Top)-headerH,
+				st.hwnd, ctrlIDPreviewTxt, a.hInst, 0,
+			)
+			if err == nil {
+				st.textEdit = edit
+				win32.SendMessage(edit, win32.WM_SETFONT, a.theme.FontMono, 1)
+				st.origEditWP = win32.SetWindowLongPtr(edit, win32.GWLP_WNDPROC, previewEditCB)
+			}
+		} else {
+			win32.SetWindowText(st.textEdit, normalized)
+			win32.MoveWindow(st.textEdit, 0, headerH, cr.Right-cr.Left, (cr.Bottom-cr.Top)-headerH, true)
+			win32.ShowWindow(st.textEdit, win32.SW_SHOW)
+		}
+		win32.SetWindowText(st.hwnd, fmt.Sprintf("全文预览 %s - cp-self", posLabel))
+		if st.textEdit != 0 {
+			win32.SetFocus(st.textEdit)
+		}
+	}
+	win32.InvalidateRect(st.hwnd, nil, true)
+}
+
 func (a *App) closePreview() {
 	if curPreview != nil && curPreview.hwnd != 0 {
 		hwnd := curPreview.hwnd
@@ -206,6 +277,12 @@ func previewWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		case hotkey.VKEscape, hotkey.VKSpace, hotkey.VKF1 + 2:
 			a.closePreview()
 			return 0
+		case hotkey.VKUp, hotkey.VKLeft, hotkey.VKPrior:
+			a.navigatePreview(-1)
+			return 0
+		case hotkey.VKDown, hotkey.VKRight, hotkey.VKNext:
+			a.navigatePreview(1)
+			return 0
 		case 'C':
 			if ctrl {
 				_ = clipboard.Restore(a.hwnd, a.store, &st.clip, shift)
@@ -221,6 +298,17 @@ func previewWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			clip := st.clip
 			a.closePreview()
 			a.pasteClip(&clip, shift)
+			return 0
+		}
+
+	case win32.WM_MOUSEWHEEL:
+		if st.clip.Kind == model.KindImage {
+			delta := win32.GET_WHEEL_DELTA_WPARAM(wp)
+			if delta > 0 {
+				a.navigatePreview(-1)
+			} else {
+				a.navigatePreview(1)
+			}
 			return 0
 		}
 
@@ -245,12 +333,27 @@ func previewEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	if st == nil || a == nil {
 		return win32.DefWindowProc(hwnd, msg, wp, lp)
 	}
-	if msg == win32.WM_KEYDOWN {
+	if msg == win32.WM_KEYDOWN || msg == win32.WM_SYSKEYDOWN {
 		vk := uint32(wp)
 		ctrl := win32.GetKeyState(hotkey.VKControl)&-32768 != 0
+		alt := win32.GetKeyState(hotkey.VKMenu)&-32768 != 0
 		shift := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
 		if vk == hotkey.VKEscape || vk == hotkey.VKF1+2 {
 			a.closePreview()
+			return 0
+		}
+		if (ctrl || alt) && vk == hotkey.VKUp {
+			a.navigatePreview(-1)
+			return 0
+		}
+		if (ctrl || alt) && vk == hotkey.VKDown {
+			a.navigatePreview(1)
+			return 0
+		}
+		if ctrl && vk == hotkey.VKReturn {
+			clip := st.clip
+			a.closePreview()
+			a.pasteClip(&clip, shift)
 			return 0
 		}
 		if ctrl && vk == 'A' {
@@ -319,9 +422,9 @@ func paintPreview(hwnd uintptr, a *App, st *previewState) {
 	}
 	parts = append(parts, time.UnixMilli(st.clip.CreatedAt).Format("2006-01-02 15:04:05"))
 	if st.clip.Kind == model.KindImage {
-		parts = append(parts, "Esc 关闭 · Ctrl+C 复制 · S 另存 PNG · Enter 粘贴")
+		parts = append(parts, "↑/↓ 切换 · Esc 关闭 · Ctrl+C 复制 · S 另存 PNG · Enter 粘贴")
 	} else {
-		parts = append(parts, "Esc/F3 关闭 · Ctrl+A 全选 · Ctrl+C 复制")
+		parts = append(parts, "Ctrl+↑/↓ 切换 · Esc/F3 关闭 · Ctrl+C 复制 · Ctrl+Enter 粘贴")
 	}
 
 	win32.SetBkMode(memDC, win32.TRANSPARENT)

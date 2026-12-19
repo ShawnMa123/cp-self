@@ -71,6 +71,7 @@ const (
 	WM_SHOWWINDOW      = 0x0018
 	WM_ACTIVATEAPP     = 0x001C
 	WM_SETCURSOR       = 0x0020
+	WM_MOUSEACTIVATE   = 0x0021
 	WM_GETMINMAXINFO   = 0x0024
 	WM_SETFONT         = 0x0030
 	WM_NCCALCSIZE      = 0x0083
@@ -93,6 +94,7 @@ const (
 	WM_RBUTTONDOWN     = 0x0204
 	WM_RBUTTONUP       = 0x0205
 	WM_MOUSEWHEEL      = 0x020A
+	WM_CAPTURECHANGED  = 0x0215
 	WM_MOUSELEAVE      = 0x02A3
 	WM_DPICHANGED      = 0x02E0
 	WM_HOTKEY          = 0x0312
@@ -104,6 +106,7 @@ const (
 	EN_CHANGE      = 0x0300
 	EM_GETSEL      = 0x00B0
 	EM_SETSEL      = 0x00B1
+	EM_CANUNDO     = 0x00C6
 	EM_SETCUEBANNER = 0x1501
 
 	// Button & ComboBox messages
@@ -116,10 +119,14 @@ const (
 	CB_SETCURSEL = 0x014E
 
 	// ShowWindow commands
-	SW_HIDE       = 0
-	SW_SHOWNORMAL = 1
-	SW_SHOW       = 5
-	SW_RESTORE    = 9
+	SW_HIDE           = 0
+	SW_SHOWNORMAL     = 1
+	SW_SHOWNOACTIVATE = 4
+	SW_SHOW           = 5
+	SW_RESTORE        = 9
+
+	// WM_MOUSEACTIVATE
+	MA_NOACTIVATE = 3
 
 	// SetWindowPos flags & special HWND
 	HWND_TOP       = uintptr(0)
@@ -203,6 +210,7 @@ const (
 	MF_STRING    = 0x00000000
 	MF_GRAYED    = 0x00000001
 	MF_CHECKED   = 0x00000008
+	MF_POPUP     = 0x00000010
 	MF_SEPARATOR = 0x00000800
 	TPM_LEFTALIGN   = 0x0000
 	TPM_RIGHTBUTTON = 0x0002
@@ -224,10 +232,13 @@ const (
 	SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001
 	DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
-	// MessageBox flags
+	// MessageBox flags & return values
 	MB_OK              = 0x00000000
+	MB_YESNO           = 0x00000004
 	MB_ICONERROR       = 0x00000010
+	MB_ICONWARNING     = 0x00000030
 	MB_ICONINFORMATION = 0x00000040
+	IDYES              = 6
 
 	// Process access
 	PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

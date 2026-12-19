@@ -22,6 +22,7 @@ import (
 	"cp-self/internal/paste"
 	"cp-self/internal/search"
 	"cp-self/internal/store"
+	"cp-self/internal/textxform"
 	"cp-self/internal/win32"
 )
 
@@ -33,24 +34,29 @@ const (
 	timerSearchDebounce = 2001
 	timerCompactCheck   = 2002
 	timerNoticeClear    = 2003
+	timerPauseResume    = 2004
+	timerHoverPreview   = 2005
 
 	// Context menu command IDs
-	ctxPaste        = 3001
-	ctxPastePlain   = 3002
-	ctxCopy         = 3003
-	ctxCopyPlain    = 3004
-	ctxPreview      = 3005
-	ctxTogglePin    = 3006
-	ctxEdit         = 3007
-	ctxSavePNG      = 3008
-	ctxDelete       = 3009
-	ctxClearFilters = 3010
+	ctxPaste         = 3001
+	ctxPastePlain    = 3002
+	ctxCopy          = 3003
+	ctxCopyPlain     = 3004
+	ctxPreview       = 3005
+	ctxTogglePin     = 3006
+	ctxEdit          = 3007
+	ctxSavePNG       = 3008
+	ctxDelete        = 3009
+	ctxClearFilters  = 3010
+	ctxClearMultiSel = 3011
+	ctxXformBase     = 3050
 
 	// More menu ("...") command IDs
 	moreKindAll   = 3101
 	moreKindTxt   = 3102
 	moreKindImg   = 3103
 	moreKindFile  = 3104
+	moreKindPin   = 3105
 	moreModeWC    = 3111
 	moreModeSub   = 3112
 	moreModeRe    = 3113
@@ -59,6 +65,7 @@ const (
 	moreImportDB  = 3121
 	moreTheme     = 3122
 	morePause     = 3123
+	morePause5m   = 3126
 	moreDataDir   = 3124
 	moreExit      = 3125
 )
@@ -95,13 +102,21 @@ type App struct {
 	searchMode     config.SearchMode
 	caseSensitive  bool
 	kindFilter     model.ClipKind
+	pinnedOnly     bool
 	searchQuery    string
 	results        []search.MatchResult
 	totalClips     int
 	compileErr     error
 	selectedIdx    int
+	anchorIdx      int
+	multiSel       map[int64]bool
+	undoStack      [][]model.Clip
 	hoverIdx       int
+	hoverTimerRow  int
 	scrollTop      int
+	sbHover        bool
+	sbDragging     bool
+	sbDragOffsetY  int32
 	searchCancel   context.CancelFunc
 	searchSeq      uint64
 	searchingAsync bool
@@ -121,15 +136,20 @@ type App struct {
 
 	// Window behavior state
 	stayOpen          bool // toggled by right-sidebar pin button (ignores HideOnBlur)
+	pauseUntil        time.Time
 	noticeText        string
 	suppressSpaceChar bool
+	suppressUndoChar  bool
 	inModal           bool
-	importing    bool
-	importResult string
-	importErr    error
-	previewHwnd  uintptr
-	editorHwnd   uintptr
-	settingsHwnd uintptr
+	importing         bool
+	importMu          sync.Mutex
+	importProgress    string
+	importResult      string
+	importErr         error
+	previewHwnd       uintptr
+	hoverTooltipHwnd  uintptr
+	editorHwnd        uintptr
+	settingsHwnd      uintptr
 }
 
 var activeApp *App
@@ -152,6 +172,9 @@ func Run(dataDir, configPath string, cfg *config.Config, st *store.Store, inst *
 		searchMode:    cfg.Search.DefaultMode,
 		caseSensitive: cfg.Search.CaseSensitive,
 		hoverIdx:      -1,
+		hoverTimerRow: -1,
+		anchorIdx:     -1,
+		multiSel:      make(map[int64]bool),
 	}
 	activeApp = app
 
@@ -281,6 +304,7 @@ func (a *App) cleanup() {
 	if a.searchCancel != nil {
 		a.searchCancel()
 	}
+	a.closeHoverTooltip()
 	a.closePreview()
 	if a.listener != nil {
 		a.listener.Stop()
@@ -302,6 +326,9 @@ func (a *App) trayTooltip() string {
 		hk = "未设置热键"
 	}
 	if a.listener != nil && a.listener.IsPaused() {
+		if !a.pauseUntil.IsZero() {
+			return fmt.Sprintf("cp-self (暂停至 %s · %s)", a.pauseUntil.Format("15:04"), hk)
+		}
 		return fmt.Sprintf("cp-self (已暂停监听 · %s)", hk)
 	}
 	return fmt.Sprintf("cp-self (%s)", hk)
@@ -371,9 +398,9 @@ func (a *App) layout() {
 	}
 	a.bottomBarRect = win32.RECT{Left: bdr, Top: bottomTop, Right: contentRight, Bottom: h - bdr}
 
-	// Optional slim inline banner when regex syntax is invalid, searching, or showing brief feedback
+	// Optional slim inline banner for errors, import progress, search, notices, or multi-select
 	errH := int32(0)
-	if a.compileErr != nil || a.searchingAsync || a.noticeText != "" {
+	if a.hasInlineBanner() {
 		errH = t.Scale(20)
 	}
 	a.errorRect = win32.RECT{Left: bdr, Top: bottomTop - errH, Right: contentRight, Bottom: bottomTop}
@@ -418,7 +445,20 @@ func (a *App) layout() {
 	a.clampScroll()
 }
 
+func (a *App) hasInlineBanner() bool {
+	if a.compileErr != nil || a.searchingAsync || a.noticeText != "" || len(a.multiSel) > 1 {
+		return true
+	}
+	a.importMu.Lock()
+	hasImp := a.importProgress != ""
+	a.importMu.Unlock()
+	return hasImp
+}
+
 func (a *App) kindShortLabel() string {
+	if a.pinnedOnly {
+		return "顶"
+	}
 	switch a.kindFilter {
 	case model.KindText:
 		return "文"
@@ -470,7 +510,9 @@ func (a *App) showPopup(forceKind model.ClipKind) {
 }
 
 func (a *App) hidePopup() {
+	a.closeHoverTooltip()
 	a.closePreview()
+	a.clearMultiSel()
 	if win32.IsWindowVisible(a.hwnd) {
 		a.saveWindowGeometry()
 		win32.ShowWindow(a.hwnd, win32.SW_HIDE)
@@ -559,6 +601,7 @@ func (a *App) refreshResults(resetSelection bool) {
 		Mode:          a.searchMode,
 		CaseSensitive: a.caseSensitive,
 		FullText:      a.cfg.Search.SearchFullText,
+		PinnedOnly:    a.pinnedOnly,
 		KindFilter:    a.kindFilter,
 	}
 
@@ -593,12 +636,25 @@ func (a *App) refreshResults(resetSelection bool) {
 }
 
 func (a *App) applySearchResult(res search.QueryResult, resetSelection bool) {
-	hadBanner := a.compileErr != nil || a.searchingAsync
+	hadBanner := a.hasInlineBanner()
 	a.results = res.Items
 	a.totalClips = res.TotalClips
 	a.compileErr = res.CompileErr
-	hasBanner := a.compileErr != nil || a.searchingAsync
-	if hadBanner != hasBanner {
+	if len(a.multiSel) > 0 {
+		present := make(map[int64]struct{}, len(a.results))
+		for i := range a.results {
+			present[a.results[i].Clip.ID] = struct{}{}
+		}
+		for id := range a.multiSel {
+			if _, ok := present[id]; !ok {
+				delete(a.multiSel, id)
+			}
+		}
+		if len(a.multiSel) <= 1 {
+			clear(a.multiSel)
+		}
+	}
+	if hadBanner != a.hasInlineBanner() {
 		a.layout()
 	}
 
@@ -608,9 +664,11 @@ func (a *App) applySearchResult(res search.QueryResult, resetSelection bool) {
 		} else {
 			a.selectedIdx = -1
 		}
+		a.anchorIdx = a.selectedIdx
 		a.scrollTop = 0
 	} else if a.selectedIdx < 0 && len(a.results) > 0 {
 		a.selectedIdx = 0
+		a.anchorIdx = 0
 	}
 
 	a.ensureSelectedVisible()
@@ -668,10 +726,140 @@ func (a *App) clearSearchSelection() {
 	win32.SendMessage(a.searchEdit, win32.EM_SETSEL, pos, pos)
 }
 
+func (a *App) isMultiSelected(id int64) bool {
+	if len(a.multiSel) == 0 {
+		return false
+	}
+	return a.multiSel[id]
+}
+
+func (a *App) clearMultiSel() {
+	if len(a.multiSel) == 0 {
+		return
+	}
+	hadBanner := a.hasInlineBanner()
+	clear(a.multiSel)
+	if hadBanner != a.hasInlineBanner() {
+		a.layout()
+	}
+}
+
+func (a *App) selectRange(fromIdx, toIdx int) {
+	if len(a.results) == 0 {
+		return
+	}
+	if fromIdx < 0 {
+		fromIdx = toIdx
+	}
+	if fromIdx < 0 {
+		fromIdx = 0
+	}
+	if toIdx < 0 {
+		toIdx = 0
+	}
+	if fromIdx >= len(a.results) {
+		fromIdx = len(a.results) - 1
+	}
+	if toIdx >= len(a.results) {
+		toIdx = len(a.results) - 1
+	}
+	lo, hi := fromIdx, toIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	hadBanner := a.hasInlineBanner()
+	clear(a.multiSel)
+	if hi > lo {
+		for i := lo; i <= hi; i++ {
+			a.multiSel[a.results[i].Clip.ID] = true
+		}
+	}
+	a.selectedIdx = toIdx
+	if hadBanner != a.hasInlineBanner() {
+		a.layout()
+	}
+	a.ensureSelectedVisible()
+	win32.InvalidateRect(a.hwnd, nil, false)
+}
+
+func (a *App) toggleMultiSelectRow(idx int) {
+	if idx < 0 || idx >= len(a.results) {
+		return
+	}
+	hadBanner := a.hasInlineBanner()
+	if len(a.multiSel) == 0 && a.selectedIdx >= 0 && a.selectedIdx < len(a.results) && a.selectedIdx != idx {
+		a.multiSel[a.results[a.selectedIdx].Clip.ID] = true
+	}
+	id := a.results[idx].Clip.ID
+	if a.multiSel[id] {
+		delete(a.multiSel, id)
+	} else {
+		a.multiSel[id] = true
+	}
+	if len(a.multiSel) <= 1 {
+		clear(a.multiSel)
+	}
+	a.selectedIdx = idx
+	a.anchorIdx = idx
+	if hadBanner != a.hasInlineBanner() {
+		a.layout()
+	}
+	win32.InvalidateRect(a.hwnd, nil, false)
+}
+
+func (a *App) selectedClips() []model.Clip {
+	if len(a.multiSel) > 1 {
+		out := make([]model.Clip, 0, len(a.multiSel))
+		for i := range a.results {
+			if a.multiSel[a.results[i].Clip.ID] {
+				out = append(out, a.results[i].Clip)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if clip, ok := a.selectedClip(); ok {
+		return []model.Clip{*clip}
+	}
+	return nil
+}
+
+func (a *App) buildMergedPlainText(clips []model.Clip) string {
+	parts := make([]string, 0, len(clips))
+	for i := range clips {
+		c := clips[i]
+		var txt string
+		switch c.Kind {
+		case model.KindFiles:
+			if raw, err := a.store.ReadFormatBlob(&c, model.FormatHDROP); err == nil {
+				if paths, pErr := clipboard.ParseHDROP(raw); pErr == nil && len(paths) > 0 {
+					txt = strings.Join(paths, "\r\n")
+				}
+			}
+			if txt == "" {
+				txt, _ = a.store.ReadFullText(&c)
+			}
+		case model.KindImage:
+			if c.QuickPasteTag != "" {
+				txt = c.QuickPasteTag
+			} else {
+				txt = c.Description
+			}
+		default:
+			txt, _ = a.store.ReadFullText(&c)
+		}
+		parts = append(parts, txt)
+	}
+	return strings.Join(parts, "\r\n")
+}
+
 func (a *App) moveSelection(delta int) {
 	if len(a.results) == 0 {
 		return
 	}
+	a.closeHoverTooltip()
+	a.clearMultiSel()
 	if a.selectedIdx < 0 {
 		a.selectedIdx = 0
 	} else {
@@ -683,9 +871,29 @@ func (a *App) moveSelection(delta int) {
 	if a.selectedIdx >= len(a.results) {
 		a.selectedIdx = len(a.results) - 1
 	}
+	a.anchorIdx = a.selectedIdx
 	a.clearSearchSelection()
 	a.ensureSelectedVisible()
 	win32.InvalidateRect(a.hwnd, nil, false)
+}
+
+func (a *App) extendSelection(delta int) {
+	if len(a.results) == 0 {
+		return
+	}
+	a.closeHoverTooltip()
+	if a.anchorIdx < 0 {
+		a.anchorIdx = max(0, a.selectedIdx)
+	}
+	next := a.selectedIdx + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(a.results) {
+		next = len(a.results) - 1
+	}
+	a.clearSearchSelection()
+	a.selectRange(a.anchorIdx, next)
 }
 
 func (a *App) selectedClip() (*model.Clip, bool) {
@@ -720,11 +928,89 @@ func (a *App) pasteClip(clip *model.Clip, plainTextOnly bool) {
 	}
 }
 
-func (a *App) copySelectedToClipboard(plainTextOnly bool) {
-	clip, ok := a.selectedClip()
-	if !ok {
+func (a *App) pasteSelection(plainTextOnly bool) {
+	clips := a.selectedClips()
+	if len(clips) == 0 {
 		return
 	}
+	if len(clips) == 1 {
+		a.pasteClip(&clips[0], plainTextOnly)
+		return
+	}
+	merged := a.buildMergedPlainText(clips)
+	a.clearMultiSel()
+	if !a.stayOpen {
+		a.hidePopup()
+	}
+	if err := clipboard.WritePlainText(a.hwnd, merged); err != nil {
+		a.tray.ShowBalloon("cp-self 合并粘贴失败", err.Error(), true)
+		return
+	}
+	for i := range clips {
+		_ = a.store.MarkPasted(clips[i].ID, a.cfg.Paste.UpdateTimestampOnPaste)
+	}
+	a.refreshResults(false)
+	target := a.tracker.Target()
+	if target.TopHWND != 0 {
+		a.tracker.Restore(a.cfg.Paste.RestoreFocusTimeoutMS)
+		time.Sleep(25 * time.Millisecond)
+		keys := a.cfg.PasteKeysForProcess(target.ProcessName)
+		_ = paste.SendKeyCombo(keys)
+	}
+}
+
+func (a *App) pasteTransformed(clip *model.Clip, kind textxform.Kind) {
+	if clip == nil {
+		return
+	}
+	raw := a.buildMergedPlainText([]model.Clip{*clip})
+	out, err := textxform.Apply(kind, raw)
+	if err != nil {
+		a.showBriefNotice(err.Error())
+		return
+	}
+	if !a.stayOpen {
+		a.hidePopup()
+	}
+	if err := clipboard.WritePlainText(a.hwnd, out); err != nil {
+		a.tray.ShowBalloon("cp-self 粘贴失败", err.Error(), true)
+		return
+	}
+	_ = a.store.MarkPasted(clip.ID, a.cfg.Paste.UpdateTimestampOnPaste)
+	a.refreshResults(false)
+
+	target := a.tracker.Target()
+	if target.TopHWND != 0 {
+		a.tracker.Restore(a.cfg.Paste.RestoreFocusTimeoutMS)
+		time.Sleep(25 * time.Millisecond)
+		keys := a.cfg.PasteKeysForProcess(target.ProcessName)
+		_ = paste.SendKeyCombo(keys)
+	} else if a.stayOpen {
+		a.showBriefNotice("已复制转换结果: " + kind.Label())
+	}
+}
+
+func (a *App) copySelectedToClipboard(plainTextOnly bool) {
+	clips := a.selectedClips()
+	if len(clips) == 0 {
+		return
+	}
+	if len(clips) > 1 {
+		merged := a.buildMergedPlainText(clips)
+		if err := clipboard.WritePlainText(a.hwnd, merged); err != nil {
+			a.tray.ShowBalloon("cp-self 合并复制失败", err.Error(), true)
+			return
+		}
+		n := len(clips)
+		a.clearMultiSel()
+		if !a.stayOpen {
+			a.hidePopup()
+			return
+		}
+		a.showBriefNotice(fmt.Sprintf("已合并复制 %d 条到剪切板", n))
+		return
+	}
+	clip := &clips[0]
 	if err := clipboard.Restore(a.hwnd, a.store, clip, plainTextOnly); err != nil {
 		a.tray.ShowBalloon("cp-self 复制失败", err.Error(), true)
 		return
@@ -766,15 +1052,21 @@ func (a *App) pasteLatestPlainGlobal() {
 }
 
 func (a *App) cycleKindFilter() {
-	switch a.kindFilter {
-	case 0:
-		a.kindFilter = model.KindText
-	case model.KindText:
-		a.kindFilter = model.KindImage
-	case model.KindImage:
-		a.kindFilter = model.KindFiles
-	default:
+	if a.pinnedOnly {
+		a.pinnedOnly = false
 		a.kindFilter = 0
+	} else {
+		switch a.kindFilter {
+		case 0:
+			a.kindFilter = model.KindText
+		case model.KindText:
+			a.kindFilter = model.KindImage
+		case model.KindImage:
+			a.kindFilter = model.KindFiles
+		default:
+			a.kindFilter = 0
+			a.pinnedOnly = true
+		}
 	}
 	a.layout()
 	a.refreshResults(true)
@@ -827,12 +1119,100 @@ func (a *App) toggleSelectedPin() {
 }
 
 func (a *App) deleteSelected() {
-	clip, ok := a.selectedClip()
-	if !ok {
+	clips := a.selectedClips()
+	if len(clips) == 0 {
 		return
 	}
-	_ = a.store.Delete(clip.ID)
+	ids := make([]int64, len(clips))
+	for i := range clips {
+		ids[i] = clips[i].ID
+	}
+	deleted, err := a.store.DeleteBatch(ids)
+	if err != nil || len(deleted) == 0 {
+		return
+	}
+	a.undoStack = append(a.undoStack, deleted)
+	if len(a.undoStack) > 20 {
+		a.undoStack = a.undoStack[len(a.undoStack)-20:]
+	}
+	a.clearMultiSel()
 	a.refreshResults(false)
+	if len(deleted) == 1 {
+		a.showBriefNotice("已删除 1 条，按 Ctrl+Z 可撤销")
+	} else {
+		a.showBriefNotice(fmt.Sprintf("已批量删除 %d 条，按 Ctrl+Z 可撤销", len(deleted)))
+	}
+}
+
+func (a *App) undoLastDelete() bool {
+	if len(a.undoStack) == 0 {
+		return false
+	}
+	batch := a.undoStack[len(a.undoStack)-1]
+	a.undoStack = a.undoStack[:len(a.undoStack)-1]
+	restored, err := a.store.Restore(batch)
+	if err != nil || restored == 0 {
+		return false
+	}
+	a.refreshResults(false)
+	if len(batch) > 0 {
+		for i := range a.results {
+			if a.results[i].Clip.ID == batch[0].ID {
+				a.selectedIdx = i
+				a.anchorIdx = i
+				a.ensureSelectedVisible()
+				break
+			}
+		}
+	}
+	a.showBriefNotice(fmt.Sprintf("已撤销删除，恢复 %d 条记录", restored))
+	return true
+}
+
+func (a *App) togglePauseMonitoring() {
+	if a.listener == nil {
+		return
+	}
+	if a.listener.IsPaused() {
+		a.resumeMonitoring(false)
+		return
+	}
+	a.pauseUntil = time.Time{}
+	win32.KillTimer(a.hwnd, timerPauseResume)
+	a.listener.SetPaused(true)
+	a.tray.UpdateTooltip(a.trayTooltip())
+	a.showBriefNotice("已暂停剪切板监听")
+}
+
+func (a *App) pauseMonitoringFor(d time.Duration) {
+	if a.listener == nil {
+		return
+	}
+	a.listener.SetPaused(true)
+	a.pauseUntil = time.Now().Add(d)
+	win32.SetTimer(a.hwnd, timerPauseResume, uint32(d.Milliseconds()))
+	a.tray.UpdateTooltip(a.trayTooltip())
+	msg := fmt.Sprintf("已暂停监听 %d 分钟，将于 %s 自动恢复", int(d.Minutes()), a.pauseUntil.Format("15:04"))
+	if win32.IsWindowVisible(a.hwnd) {
+		a.showBriefNotice(msg)
+	} else {
+		a.tray.ShowBalloon("cp-self 临时暂停监听", msg, false)
+	}
+}
+
+func (a *App) resumeMonitoring(auto bool) {
+	if a.listener == nil {
+		return
+	}
+	win32.KillTimer(a.hwnd, timerPauseResume)
+	a.pauseUntil = time.Time{}
+	a.listener.SetPaused(false)
+	a.tray.UpdateTooltip(a.trayTooltip())
+	if auto {
+		a.tray.ShowBalloon("cp-self 已恢复监听", "定时暂停结束，已自动恢复剪切板历史记录。", false)
+	} else if win32.IsWindowVisible(a.hwnd) {
+		a.showBriefNotice("已恢复剪切板监听")
+	}
 }
 
 func (a *App) saveSelectedImagePNG() {
@@ -880,10 +1260,11 @@ func (a *App) showMoreMenu() {
 		return win32.MF_STRING
 	}
 
-	win32.AppendMenu(hMenu, chk(a.kindFilter == 0), moreKindAll, fmt.Sprintf("显示全部 (%d)", a.totalClips))
-	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindText), moreKindTxt, "仅看文本 (/txt)")
-	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindImage), moreKindImg, "仅看图片 (/img)")
-	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindFiles), moreKindFile, "仅看文件 (/file)")
+	win32.AppendMenu(hMenu, chk(a.kindFilter == 0 && !a.pinnedOnly), moreKindAll, fmt.Sprintf("显示全部 (%d)", a.totalClips))
+	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindText && !a.pinnedOnly), moreKindTxt, "仅看文本 (/txt)")
+	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindImage && !a.pinnedOnly), moreKindImg, "仅看图片 (/img)")
+	win32.AppendMenu(hMenu, chk(a.kindFilter == model.KindFiles && !a.pinnedOnly), moreKindFile, "仅看文件 (/file)")
+	win32.AppendMenu(hMenu, chk(a.pinnedOnly), moreKindPin, "仅看置顶 (/pin)")
 	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
 
 	win32.AppendMenu(hMenu, chk(a.searchMode == config.SearchModeWildcard), moreModeWC, "通配符布尔搜索 (*)")
@@ -908,6 +1289,7 @@ func (a *App) showMoreMenu() {
 		pauseLabel = "恢复剪切板监听"
 	}
 	win32.AppendMenu(hMenu, chk(a.listener != nil && a.listener.IsPaused()), morePause, pauseLabel)
+	win32.AppendMenu(hMenu, win32.MF_STRING, morePause5m, "临时暂停监听 5 分钟 (自动恢复)")
 	win32.AppendMenu(hMenu, win32.MF_STRING, moreDataDir, "打开便携数据目录")
 	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
 	win32.AppendMenu(hMenu, win32.MF_STRING, moreExit, "退出 cp-self")
@@ -920,18 +1302,29 @@ func (a *App) showMoreMenu() {
 	switch cmd {
 	case moreKindAll:
 		a.kindFilter = 0
+		a.pinnedOnly = false
 		a.layout()
 		a.refreshResults(true)
 	case moreKindTxt:
 		a.kindFilter = model.KindText
+		a.pinnedOnly = false
 		a.layout()
 		a.refreshResults(true)
 	case moreKindImg:
 		a.kindFilter = model.KindImage
+		a.pinnedOnly = false
 		a.layout()
 		a.refreshResults(true)
 	case moreKindFile:
 		a.kindFilter = model.KindFiles
+		a.pinnedOnly = false
+		a.layout()
+		a.refreshResults(true)
+	case moreKindPin:
+		a.pinnedOnly = !a.pinnedOnly
+		if a.pinnedOnly {
+			a.kindFilter = 0
+		}
 		a.layout()
 		a.refreshResults(true)
 	case moreModeWC:
@@ -956,10 +1349,9 @@ func (a *App) showMoreMenu() {
 	case moreTheme:
 		a.toggleTheme()
 	case morePause:
-		if a.listener != nil {
-			a.listener.SetPaused(!a.listener.IsPaused())
-			a.tray.UpdateTooltip(a.trayTooltip())
-		}
+		a.togglePauseMonitoring()
+	case morePause5m:
+		a.pauseMonitoringFor(5 * time.Minute)
 	case moreDataDir:
 		win32.ShellOpenFolder(a.dataDir)
 	case moreExit:
@@ -968,17 +1360,62 @@ func (a *App) showMoreMenu() {
 }
 
 func (a *App) showListContextMenu(screenX, screenY int32) {
-	clip, ok := a.selectedClip()
-	if !ok {
+	a.closeHoverTooltip()
+	sel := a.selectedClips()
+	if len(sel) == 0 {
 		return
 	}
 	hMenu := win32.CreatePopupMenu()
 	defer win32.DestroyMenu(hMenu)
 
+	if len(sel) > 1 {
+		win32.AppendMenu(hMenu, win32.MF_STRING, ctxPaste, fmt.Sprintf("合并粘贴 %d 条\tEnter", len(sel)))
+		win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopy, fmt.Sprintf("合并复制 %d 条\tCtrl+C", len(sel)))
+		win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
+		win32.AppendMenu(hMenu, win32.MF_STRING, ctxDelete, fmt.Sprintf("批量删除 %d 条\tCtrl+Del", len(sel)))
+		win32.AppendMenu(hMenu, win32.MF_STRING, ctxClearMultiSel, "取消多选\tEsc")
+
+		a.inModal = true
+		cmd := win32.TrackPopupMenu(hMenu, win32.TPM_LEFTALIGN|win32.TPM_RIGHTBUTTON|win32.TPM_RETURNCMD, screenX, screenY, a.hwnd)
+		a.inModal = false
+		switch cmd {
+		case ctxPaste:
+			a.pasteSelection(true)
+		case ctxCopy:
+			a.copySelectedToClipboard(true)
+		case ctxDelete:
+			a.deleteSelected()
+		case ctxClearMultiSel:
+			a.clearMultiSel()
+			win32.InvalidateRect(a.hwnd, nil, false)
+		}
+		return
+	}
+
+	clip := &sel[0]
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPaste, "粘贴\tEnter")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPastePlain, "纯文本粘贴\tShift+Enter")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopy, "复制到剪切板\tCtrl+C")
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxCopyPlain, "仅复制纯文本\tCtrl+Shift+C")
+
+	var xformMenu uintptr
+	if clip.Kind == model.KindText || clip.Kind == model.KindFiles {
+		xformMenu = win32.CreatePopupMenu()
+		for _, k := range []textxform.Kind{
+			textxform.KindTrim,
+			textxform.KindSingleLine,
+			textxform.KindUpper,
+			textxform.KindLower,
+			textxform.KindJSONPretty,
+			textxform.KindJSONMinify,
+			textxform.KindURLDecode,
+			textxform.KindExtractLinks,
+		} {
+			win32.AppendMenu(xformMenu, win32.MF_STRING, uintptr(ctxXformBase+uint32(k)), k.Label())
+		}
+		win32.AppendMenu(hMenu, win32.MF_POPUP, xformMenu, "转换后粘贴")
+	}
+
 	win32.AppendMenu(hMenu, win32.MF_STRING, ctxPreview, "预览大图 / 全文\tF3")
 	win32.AppendMenu(hMenu, win32.MF_SEPARATOR, 0, "")
 
@@ -998,6 +1435,11 @@ func (a *App) showListContextMenu(screenX, screenY int32) {
 	a.inModal = true
 	cmd := win32.TrackPopupMenu(hMenu, win32.TPM_LEFTALIGN|win32.TPM_RIGHTBUTTON|win32.TPM_RETURNCMD, screenX, screenY, a.hwnd)
 	a.inModal = false
+
+	if cmd > ctxXformBase && cmd <= ctxXformBase+uint32(textxform.KindExtractLinks) {
+		a.pasteTransformed(clip, textxform.Kind(cmd-ctxXformBase))
+		return
+	}
 
 	switch cmd {
 	case ctxPaste:
@@ -1044,6 +1486,7 @@ func (a *App) showTrayMenu() {
 		pauseText = "恢复剪切板监听"
 	}
 	win32.AppendMenu(hMenu, pauseFlags, trayMenuPause, pauseText)
+	win32.AppendMenu(hMenu, win32.MF_STRING, trayMenuPause5m, "临时暂停监听 5 分钟 (自动恢复)")
 	themeText := "切换为深色主题"
 	if a.theme.Mode == config.ThemeDark {
 		themeText = "切换为浅色主题"
@@ -1067,10 +1510,9 @@ func (a *App) showTrayMenu() {
 	case trayMenuImportDB:
 		a.startImportDBDialog()
 	case trayMenuPause:
-		if a.listener != nil {
-			a.listener.SetPaused(!a.listener.IsPaused())
-			a.tray.UpdateTooltip(a.trayTooltip())
-		}
+		a.togglePauseMonitoring()
+	case trayMenuPause5m:
+		a.pauseMonitoringFor(5 * time.Minute)
 	case trayMenuTheme:
 		a.toggleTheme()
 	case trayMenuDataDir:
@@ -1082,7 +1524,9 @@ func (a *App) showTrayMenu() {
 
 func (a *App) clearSearchAndFilters() {
 	a.kindFilter = 0
+	a.pinnedOnly = false
 	a.searchQuery = ""
+	a.clearMultiSel()
 	if a.searchEdit != 0 {
 		win32.SetWindowText(a.searchEdit, "")
 	}
@@ -1102,10 +1546,37 @@ func (a *App) startImportDBDialog() {
 	}
 
 	a.importing = true
-	a.tray.ShowBalloon("cp-self 开始导入历史库", fmt.Sprintf("正在后台流式导入 %s，完成后将弹窗提示。", filepath.Base(dbPath)), false)
+	a.importMu.Lock()
+	a.importProgress = fmt.Sprintf("正在导入 %s ...", filepath.Base(dbPath))
+	a.importMu.Unlock()
+	a.layout()
+	win32.InvalidateRect(a.hwnd, nil, false)
+	a.tray.ShowBalloon("cp-self 开始导入历史库", fmt.Sprintf("正在后台流式导入 %s，进度将在窗口底栏实时显示。", filepath.Base(dbPath)), false)
 
 	go func(path string) {
-		stats, err := importer.ImportSQLiteHistory(context.Background(), path, a.store, nil)
+		var lastPost time.Time
+		progressFn := func(stage string, done, total int) {
+			now := time.Now()
+			if done < total && now.Sub(lastPost) < 120*time.Millisecond {
+				return
+			}
+			lastPost = now
+			var txt string
+			if total > 0 {
+				txt = fmt.Sprintf("正在导入 (%s): %d / %d", stage, done, total)
+			} else {
+				txt = fmt.Sprintf("正在导入 (%s): %d 条...", stage, done)
+			}
+			a.importMu.Lock()
+			a.importProgress = txt
+			a.importMu.Unlock()
+			win32.PostMessage(a.hwnd, wmImportProgress, 0, 0)
+		}
+
+		stats, err := importer.ImportSQLiteHistory(context.Background(), path, a.store, progressFn)
+		a.importMu.Lock()
+		a.importProgress = ""
+		a.importMu.Unlock()
 		if err != nil {
 			a.importErr = err
 			a.importResult = ""
@@ -1181,12 +1652,23 @@ func (a *App) paintErrorBanner(hdc uintptr) {
 	win32.SetBkMode(hdc, win32.TRANSPARENT)
 	win32.SelectObject(hdc, t.FontSmall)
 	textRc := win32.RECT{Left: rc.Left + t.Scale(8), Top: rc.Top, Right: rc.Right - t.Scale(8), Bottom: rc.Bottom}
+	a.importMu.Lock()
+	impProg := a.importProgress
+	a.importMu.Unlock()
+
 	if a.compileErr != nil {
 		win32.SetTextColor(hdc, t.TextError)
 		win32.DrawText(hdc, a.compileErr.Error(), &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
+	} else if impProg != "" {
+		win32.SetTextColor(hdc, t.Accent)
+		win32.DrawText(hdc, impProg, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 	} else if a.noticeText != "" {
 		win32.SetTextColor(hdc, t.Accent)
-		win32.DrawText(hdc, a.noticeText, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
+		win32.DrawText(hdc, a.noticeText, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
+	} else if len(a.multiSel) > 1 {
+		win32.SetTextColor(hdc, t.Accent)
+		msg := fmt.Sprintf("已多选 %d 条 · Enter 合并粘贴 · Ctrl+C 合并复制 · Ctrl+Del 批量删除 · Esc 取消", len(a.multiSel))
+		win32.DrawText(hdc, msg, &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_END_ELLIPSIS|win32.DT_NOPREFIX)
 	} else if a.searchingAsync {
 		win32.SetTextColor(hdc, t.TextMuted)
 		win32.DrawText(hdc, "正在后台深度检索...", &textRc, win32.DT_LEFT|win32.DT_VCENTER|win32.DT_SINGLELINE|win32.DT_NOPREFIX)
@@ -1270,7 +1752,7 @@ func (a *App) paintSidebar(hdc uintptr) {
 func (a *App) isButtonActive(id string) bool {
 	switch id {
 	case "kind_cycle":
-		return a.kindFilter != 0
+		return a.kindFilter != 0 || a.pinnedOnly
 	case "mode":
 		return a.searchMode == config.SearchModeRegex
 	case "case":
@@ -1314,7 +1796,46 @@ func (a *App) hitTestButton(x, y int32) string {
 	return ""
 }
 
+func (a *App) scrollToThumbY(y int32) {
+	hitRc, thumbRc, maxScroll, ok := a.scrollbarGeometry(a.listRect)
+	if !ok || maxScroll <= 0 {
+		return
+	}
+	thumbH := thumbRc.Bottom - thumbRc.Top
+	avail := (hitRc.Bottom - hitRc.Top) - thumbH
+	if avail <= 0 {
+		return
+	}
+	top := y - a.sbDragOffsetY
+	if top < hitRc.Top {
+		top = hitRc.Top
+	}
+	if top > hitRc.Top+avail {
+		top = hitRc.Top + avail
+	}
+	newScroll := int(int64(top-hitRc.Top)*int64(maxScroll)+int64(avail/2)) / int(avail)
+	if newScroll != a.scrollTop {
+		a.scrollTop = newScroll
+		a.clampScroll()
+		win32.InvalidateRect(a.hwnd, nil, false)
+	}
+}
+
+func (a *App) hitTestScrollbar(x, y int32) (onBar, onThumb bool, thumbRc win32.RECT) {
+	hitRc, tRc, _, ok := a.scrollbarGeometry(a.listRect)
+	if !ok {
+		return false, false, win32.RECT{}
+	}
+	if x >= hitRc.Left && x <= hitRc.Right && y >= hitRc.Top && y <= hitRc.Bottom {
+		return true, y >= tRc.Top && y <= tRc.Bottom, tRc
+	}
+	return false, false, win32.RECT{}
+}
+
 func (a *App) hitTestRow(x, y int32) int {
+	if onBar, _, _ := a.hitTestScrollbar(x, y); onBar {
+		return -1
+	}
 	if y < a.listRect.Top || y >= a.listRect.Bottom || x < a.listRect.Left || x >= a.listRect.Right {
 		return -1
 	}
@@ -1444,6 +1965,17 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 				win32.InvalidateRect(hwnd, nil, false)
 			}
 			return 0
+		case timerPauseResume:
+			a.resumeMonitoring(true)
+			return 0
+		case timerHoverPreview:
+			win32.KillTimer(hwnd, timerHoverPreview)
+			if a.cfg.UI.HoverPreview && !a.inModal && a.previewHwnd == 0 && !a.sbDragging && win32.IsWindowVisible(hwnd) {
+				if a.hoverTimerRow >= 0 && a.hoverTimerRow == a.hoverIdx && a.hoverTimerRow < len(a.results) {
+					a.openHoverTooltip(a.hoverTimerRow)
+				}
+			}
+			return 0
 		}
 
 	case win32.WM_COMMAND:
@@ -1488,9 +2020,17 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			if a.searchEdit != 0 {
 				win32.SendMessage(a.searchEdit, win32.WM_SETFONT, a.theme.FontUI, 1)
 			}
-			a.layout()
-			win32.InvalidateRect(hwnd, nil, true)
 		}
+		if lp != 0 {
+			suggested := win32.ReadRectPtr(lp)
+			sw := suggested.Right - suggested.Left
+			sh := suggested.Bottom - suggested.Top
+			if sw >= a.theme.Scale(320) && sh >= a.theme.Scale(260) {
+				win32.SetWindowPos(hwnd, 0, suggested.Left, suggested.Top, sw, sh, win32.SWP_NOZORDER|win32.SWP_NOACTIVATE)
+			}
+		}
+		a.layout()
+		win32.InvalidateRect(hwnd, nil, true)
 		return 0
 
 	case win32.WM_ACTIVATE:
@@ -1504,18 +2044,37 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case win32.WM_MOUSEMOVE:
 		x := win32.GET_X_LPARAM(lp)
 		y := win32.GET_Y_LPARAM(lp)
+		if a.sbDragging {
+			a.scrollToThumbY(y)
+			return 0
+		}
 		win32.TrackMouseLeave(hwnd)
+		onBar, _, _ := a.hitTestScrollbar(x, y)
 		btnID := a.hitTestButton(x, y)
 		rowIdx := a.hitTestRow(x, y)
-		if btnID != a.hoverBtnID || rowIdx != a.hoverIdx {
+		if onBar != a.sbHover || btnID != a.hoverBtnID || rowIdx != a.hoverIdx {
+			rowChanged := rowIdx != a.hoverIdx
+			a.sbHover = onBar
 			a.hoverBtnID = btnID
 			a.hoverIdx = rowIdx
+			if rowChanged {
+				a.closeHoverTooltip()
+				win32.KillTimer(hwnd, timerHoverPreview)
+				a.hoverTimerRow = rowIdx
+				if rowIdx >= 0 && a.cfg.UI.HoverPreview && a.previewHwnd == 0 && !a.inModal {
+					win32.SetTimer(hwnd, timerHoverPreview, 480)
+				}
+			}
 			win32.InvalidateRect(hwnd, nil, false)
 		}
 		return 0
 
 	case win32.WM_MOUSELEAVE:
-		if a.hoverBtnID != "" || a.hoverIdx != -1 {
+		win32.KillTimer(hwnd, timerHoverPreview)
+		a.hoverTimerRow = -1
+		a.closeHoverTooltip()
+		if a.sbHover || a.hoverBtnID != "" || a.hoverIdx != -1 {
+			a.sbHover = false
 			a.hoverBtnID = ""
 			a.hoverIdx = -1
 			win32.InvalidateRect(hwnd, nil, false)
@@ -1525,19 +2084,57 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case win32.WM_LBUTTONDOWN:
 		x := win32.GET_X_LPARAM(lp)
 		y := win32.GET_Y_LPARAM(lp)
+		a.closeHoverTooltip()
+		if onBar, onThumb, thumbRc := a.hitTestScrollbar(x, y); onBar {
+			if onThumb {
+				a.sbDragOffsetY = y - thumbRc.Top
+			} else {
+				a.sbDragOffsetY = (thumbRc.Bottom - thumbRc.Top) / 2
+				a.scrollToThumbY(y)
+			}
+			a.sbDragging = true
+			win32.SetCapture(hwnd)
+			win32.InvalidateRect(hwnd, nil, false)
+			return 0
+		}
 		if btnID := a.hitTestButton(x, y); btnID != "" {
 			a.handleButtonClick(btnID)
 			return 0
 		}
 		if idx := a.hitTestRow(x, y); idx >= 0 {
-			a.selectedIdx = idx
-			win32.InvalidateRect(hwnd, nil, false)
+			ctrl := win32.GetKeyState(hotkey.VKControl)&-32768 != 0
+			shift := win32.GetKeyState(hotkey.VKShift)&-32768 != 0
+			if shift && a.anchorIdx >= 0 {
+				a.selectRange(a.anchorIdx, idx)
+			} else if ctrl {
+				a.toggleMultiSelectRow(idx)
+			} else {
+				a.clearMultiSel()
+				a.selectedIdx = idx
+				a.anchorIdx = idx
+				win32.InvalidateRect(hwnd, nil, false)
+			}
 			if a.searchEdit != 0 {
 				win32.SetFocus(a.searchEdit)
 				a.clearSearchSelection()
 			}
 		}
 		return 0
+
+	case win32.WM_LBUTTONUP:
+		if a.sbDragging {
+			a.sbDragging = false
+			win32.ReleaseCapture()
+			win32.InvalidateRect(hwnd, nil, false)
+			return 0
+		}
+
+	case win32.WM_CAPTURECHANGED:
+		if a.sbDragging {
+			a.sbDragging = false
+			win32.InvalidateRect(hwnd, nil, false)
+			return 0
+		}
 
 	case win32.WM_LBUTTONDBLCLK:
 		x := win32.GET_X_LPARAM(lp)
@@ -1553,8 +2150,12 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		x := win32.GET_X_LPARAM(lp)
 		y := win32.GET_Y_LPARAM(lp)
 		if idx := a.hitTestRow(x, y); idx >= 0 {
-			a.selectedIdx = idx
-			win32.InvalidateRect(hwnd, nil, false)
+			if !a.isMultiSelected(a.results[idx].Clip.ID) {
+				a.clearMultiSel()
+				a.selectedIdx = idx
+				a.anchorIdx = idx
+				win32.InvalidateRect(hwnd, nil, false)
+			}
 			pt := win32.GetCursorPos()
 			a.showListContextMenu(pt.X, pt.Y)
 		}
@@ -1568,6 +2169,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		return 0
 
 	case win32.WM_MOUSEWHEEL:
+		a.closeHoverTooltip()
 		delta := win32.GET_WHEEL_DELTA_WPARAM(wp)
 		step := 3
 		if delta > 0 {
@@ -1591,8 +2193,14 @@ func mainWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 		return 0
 
+	case wmImportProgress:
+		a.layout()
+		win32.InvalidateRect(hwnd, nil, false)
+		return 0
+
 	case wmImportDone:
 		a.importing = false
+		a.layout()
 		a.refreshResults(true)
 		a.inModal = true
 		if a.importErr != nil {
@@ -1643,10 +2251,18 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 		switch vk {
 		case hotkey.VKDown:
-			a.moveSelection(1)
+			if shift {
+				a.extendSelection(1)
+			} else {
+				a.moveSelection(1)
+			}
 			return 0
 		case hotkey.VKUp:
-			a.moveSelection(-1)
+			if shift {
+				a.extendSelection(-1)
+			} else {
+				a.moveSelection(-1)
+			}
 			return 0
 		case hotkey.VKNext:
 			a.moveSelection(a.visibleRowCount())
@@ -1655,12 +2271,13 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			a.moveSelection(-a.visibleRowCount())
 			return 0
 		case hotkey.VKReturn:
-			if clip, ok := a.selectedClip(); ok {
-				a.pasteClip(clip, shift)
-			}
+			a.pasteSelection(shift)
 			return 0
 		case hotkey.VKEscape:
-			if win32.GetWindowText(hwnd) != "" || a.kindFilter != 0 {
+			if len(a.multiSel) > 1 {
+				a.clearMultiSel()
+				win32.InvalidateRect(a.hwnd, nil, false)
+			} else if win32.GetWindowText(hwnd) != "" || a.kindFilter != 0 || a.pinnedOnly {
 				a.clearSearchAndFilters()
 			} else {
 				a.hidePopup()
@@ -1714,6 +2331,14 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			case vk == 'S':
 				a.saveSelectedImagePNG()
 				return 0
+			case vk == 'Z':
+				canUndoEdit := win32.SendMessage(hwnd, win32.EM_CANUNDO, 0, 0) != 0
+				if len(a.undoStack) > 0 && (win32.GetWindowText(hwnd) == "" || !canUndoEdit) {
+					if a.undoLastDelete() {
+						a.suppressUndoChar = true
+						return 0
+					}
+				}
 			case vk == hotkey.VKOEMComma:
 				a.openSettingsDialog()
 				return 0
@@ -1738,6 +2363,10 @@ func searchEditWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 		if ch == hotkey.VKSpace && a.suppressSpaceChar {
 			a.suppressSpaceChar = false
+			return 0
+		}
+		if ch == 0x1A && a.suppressUndoChar { // Ctrl+Z handled by clip undo
+			a.suppressUndoChar = false
 			return 0
 		}
 		// Suppress control characters generated by our Ctrl+A/E/P/R/S shortcuts to prevent Windows beep.

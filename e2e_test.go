@@ -284,6 +284,10 @@ func TestE2EBasicOperations(t *testing.T) {
 	if len(resImg.Items) != 1 || resImg.Items[0].Clip.ID != imgClip.ID {
 		t.Fatalf("/img filter failed: got %d items", len(resImg.Items))
 	}
+	resPin := search.Execute(context.Background(), clips, "/pin", search.Options{Mode: config.SearchModeWildcard}, st.ReadFullText)
+	if len(resPin.Items) != 1 || resPin.Items[0].Clip.ID != imgClip.ID {
+		t.Fatalf("/pin filter failed: got %d items", len(resPin.Items))
+	}
 	resFile := search.Execute(context.Background(), clips, "/file 报告", search.Options{Mode: config.SearchModeWildcard}, st.ReadFullText)
 	if len(resFile.Items) != 1 || resFile.Items[0].Clip.ID != fileClip.ID {
 		t.Fatalf("/file filter failed: got %d items", len(resFile.Items))
@@ -357,6 +361,44 @@ func TestE2EBasicOperations(t *testing.T) {
 	}
 	if _, err := imgcodec.DecodePNG(rawBackPNG); err != nil {
 		t.Fatalf("restored PNG failed to decode: %v", err)
+	}
+
+	// 7. Batch delete + Ctrl+Z undo restore (including pinned image blob preservation) + Stats + ClearUnpinned
+	snapNow := reopened.Snapshot()
+	if len(snapNow) < 2 {
+		t.Fatalf("expected at least 2 clips for batch undo test, got %d", len(snapNow))
+	}
+	batchIDs := []int64{imgClip.ID, snapNow[len(snapNow)-1].ID}
+	deletedBatch, err := reopened.DeleteBatch(batchIDs)
+	if err != nil || len(deletedBatch) != 2 {
+		t.Fatalf("DeleteBatch failed: len=%d err=%v", len(deletedBatch), err)
+	}
+	if _, exists := reopened.Get(imgClip.ID); exists {
+		t.Fatalf("expected deleted image clip to be absent before undo")
+	}
+	restoredCount, err := reopened.Restore(deletedBatch)
+	if err != nil || restoredCount != 2 {
+		t.Fatalf("Restore (undo) failed: restored=%d err=%v", restoredCount, err)
+	}
+	restoredImg, ok := reopened.Get(imgClip.ID)
+	if !ok || !restoredImg.Pinned || restoredImg.QuickPasteTag != "架构图-首页" {
+		t.Fatalf("restored image clip lost metadata: ok=%v clip=%+v", ok, restoredImg)
+	}
+	if rawAfterUndo, err := reopened.ReadFormatBlob(&restoredImg, model.FormatPNG); err != nil || len(rawAfterUndo) == 0 {
+		t.Fatalf("restored image PNG blob missing after undo: err=%v", err)
+	}
+
+	statsBefore := reopened.Stats()
+	if statsBefore.TotalClips < 2 || statsBefore.PinnedClips != 1 || statsBefore.TotalBytes <= 0 {
+		t.Fatalf("unexpected Stats before clear: %+v", statsBefore)
+	}
+	cleared, err := reopened.ClearUnpinned()
+	if err != nil || cleared != statsBefore.UnpinnedClips {
+		t.Fatalf("ClearUnpinned failed: cleared=%d want=%d err=%v", cleared, statsBefore.UnpinnedClips, err)
+	}
+	statsAfter := reopened.Stats()
+	if statsAfter.TotalClips != 1 || statsAfter.PinnedClips != 1 || statsAfter.UnpinnedClips != 0 {
+		t.Fatalf("unexpected Stats after ClearUnpinned: %+v", statsAfter)
 	}
 	rawBackThumb, err := reopened.ReadThumbBlob(&gotImg)
 	if err != nil || len(rawBackThumb) == 0 {
